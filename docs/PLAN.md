@@ -136,6 +136,11 @@
 - 本地 embedding（小模型或 API，不进关键路径）
 - HTTP 查询接口
 - 日志保留 / 分层存储
+- 引入 SurrealDB（需先 spike + ADR，2026-12 评估结论：适配性高，Rust 原生可嵌入，HNSW 参数与 `VectorIndex` trait 对齐）
+  - **推荐形态**：`SurrealVectorIndex` 作为 `VectorIndex` trait 的第二个实现（嵌入式，藏在 trait 后面，角色 A），不替换自写 HNSW；P3 benchmark 加入"自写 HNSW vs SurrealDB HNSW vs 暴力索引"三方对照
+  - 备选：episode store / metadata 存储
+  - 待验证：snapshot/restore 的原子性与校验和语义；嵌入后端的 fsync 语义对 watermark 叙事的影响
+  - 红线：journal 与执行状态不交出去，"日志是事实来源"不变
 - 分布式 worker（不建议，会引入共识问题）
 
 ## 如果时间不够，按这个顺序砍
