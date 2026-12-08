@@ -78,7 +78,7 @@ durable-agent-runtime/
 │   ├── LEARNING.md        # 每个阶段学什么、怎么练
 │   └── decisions/         # ADR
 ├── archive/               # 旧方向（SecureAgent Runtime）存档，不参与新项目
-├── AGENTS.md              # agent 协作规则：导师模式，不代写
+├── AGENTS.md              # agent 协作规则：方案用户定，实现不提交，讲清楚才交付
 └── rust-toolchain.toml
 ```
 
@@ -108,7 +108,7 @@ durable-agent-runtime/
 
 ## 协作方式
 
-这是一个学习优先的个人项目，核心代码自己写。见 [AGENTS.md](AGENTS.md)：agent 默认只解释、给方案、review，不代写实现。
+这是一个学习优先的个人项目。见 [AGENTS.md](AGENTS.md)：方案由作者选定，agent 可实现但不提交，交付时讲清楚设计决策。
 
 ## License
 
