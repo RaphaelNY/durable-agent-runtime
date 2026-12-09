@@ -306,8 +306,9 @@ sequenceDiagram
 
 ## 7. 相关 ADR
 
-ADR-0010、ADR-0007 已定稿；其余会直接改变 CP3/CP6/CP7/CP8 的答案，需要在对应 ADR 里定稿：
+ADR-0006、ADR-0007、ADR-0010 已定稿；其余会直接改变 CP3/CP6/CP7/CP8 的答案，需要在对应 ADR 里定稿：
 
+- ADR-0006（已定稿）：EventId/RunId = ULID；`seq` 每 run 从 0；`ts_ms` 注入时钟；`schema_version`/`error_class` 规则。
 - ADR-0010（已定稿）：已 ack 的事件掉电安全；Linux `fsync`，macOS `fsync` + `F_FULLFSYNC`；未 ack 的事件可能丢失。
 - ADR-0007（已定稿）：JSONL + 行外 CRC32C 前缀；文件头 magic/`format_version`；尾部截断、中间损坏报错；位置用 `JournalPosition`。
 - ADR-0008：payload 内联还是 blob？blob 写入失败时事件怎么写？
