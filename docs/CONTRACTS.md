@@ -73,16 +73,17 @@ enum EventKind {
 
 | 方案 | 优点 | 缺点 |
 | --- | --- | --- |
-| JSONL + 每行 CRC32C | 可直接 `tail -f`，调试友好 | 需要自己保证一行一条，半行靠解析失败检测 |
+| JSONL + 行外 CRC32C | 可直接 `tail -f`，调试友好；CRC 不必 canonical JSON | 行格式约束；比二进制慢 |
 | 二进制帧 `[len][crc32c][payload]` | 截断/撕裂检测直接，性能好 | 不可读，需要工具 |
 | 长度前缀 + JSON + CRC | 兼顾 | 实现稍多 |
 
-建议 MVP：**JSONL + 每行 `crc32c` 字段**。规则：
+**已定稿：JSONL + 行外 CRC32C 前缀，见 [ADR-0007](decisions/0007-journal-framing.md)。**
 
-- 每行是一个完整 `EventEnvelope` 的 JSON，外加 `crc32c`（对规范化后的其余字段计算）。
-- 读取时：解析失败或 CRC 不匹配 → 视为尾部损坏，截断到上一条完整记录并记录告警。
-- 不允许空行；末尾必须有换行。
-- 单条记录大小上限（例如 64 KiB），超过走 blob。
+- 格式：`<8 位十六进制 CRC32C> <compact JSON>\n`；CRC 覆盖空格后的 JSON 字节，不含前缀和换行。
+- 文件头：首行 header 记录，含 magic 和 `format_version`。
+- 读取时顺序扫描到第一条无效记录；尾部损坏截断 + fsync，中间损坏默认报错（不跳过）。
+- 不允许空行；单条记录上限 64 KiB，超过走 blob。
+- 位置用 `JournalPosition { segment_id, offset }`；MVP 只有 segment 0。
 
 ## 4. 状态机契约
 
@@ -152,17 +153,19 @@ trait VectorIndex {
 }
 
 struct Checkpoint {
-    last_offset: u64,        // 已消费到的 journal 偏移（或事件序号）
+    last_position: JournalPosition,  // { segment_id, offset }；MVP 只有 segment 0
     snapshot_id: u64,
     schema_version: u16,
     checksum: Digest,
 }
 ```
 
+> 位置建议用 `JournalPosition { segment_id, offset }`，不要只存裸 offset；见 ADR-0007 §6，ADR-0009 定稿。
+
 索引规则：
 
 - **幂等 upsert**：同一个 `episode_id` 重复写入不产生重复条目；内容变化则覆盖。
-- **checkpoint 原子写**：临时文件 → fsync → rename；包含 offset、snapshot id、校验和。
+- **checkpoint 原子写**：临时文件 → fsync → rename；包含 `JournalPosition`、snapshot id、校验和。
 - **watermark**：查询返回已消费到的位置，调用方据此判断新鲜度。
 - **可重建**：删除索引目录后，从 journal（或 episode store）重新消费即可。
 - **不阻塞写**：indexer 落后只影响查询新鲜度，不影响 engine。

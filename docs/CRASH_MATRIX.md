@@ -32,6 +32,7 @@ Agent 帮用户订酒店：
 - 已完成 activity 的结果从 journal 复用，重放不再次调用外部系统。
 - `ActivityScheduled` 必须在调用对应 activity 之前 append 并按 ADR-0010 的持久性策略落盘；否则会出现矩阵未覆盖的“副作用已发生、调度事件未持久化”边界。
 - 本文假设进入每个崩溃点时，之前的事件都已按持久性策略落盘；否则问题会退化为更早的崩溃点。
+- 记录分帧见 ADR-0007：`<8 位 CRC32C> <compact JSON>\n`；恢复顺序扫描到第一条无效记录；尾部截断，中间损坏报错。
 - 索引是派生视图：可以落后、可以重建，不阻塞写路径。
 - 持久性承诺见 ADR-0010：已 ack 的事件掉电安全，未 ack 的事件可能丢失；本文的 CP3/CP6 按此定义。
 
@@ -305,9 +306,9 @@ sequenceDiagram
 
 ## 7. 相关 ADR
 
-ADR-0010 已定稿；其余会直接改变 CP3/CP6/CP7/CP8 的答案，需要在对应 ADR 里定稿：
+ADR-0010、ADR-0007 已定稿；其余会直接改变 CP3/CP6/CP7/CP8 的答案，需要在对应 ADR 里定稿：
 
 - ADR-0010（已定稿）：已 ack 的事件掉电安全；Linux `fsync`，macOS `fsync` + `F_FULLFSYNC`；未 ack 的事件可能丢失。
-- ADR-0007：journal 分帧用 JSONL+CRC 还是二进制帧？截断规则是什么？
+- ADR-0007（已定稿）：JSONL + 行外 CRC32C 前缀；文件头 magic/`format_version`；尾部截断、中间损坏报错；位置用 `JournalPosition`。
 - ADR-0008：payload 内联还是 blob？blob 写入失败时事件怎么写？
 - ADR-0009：checkpoint 如何原子落盘？watermark 用什么位置表示？
