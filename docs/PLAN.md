@@ -37,7 +37,7 @@
 
 **实现**：
 
-1. journal：append、read、CRC、截断尾部、两种 fsync 模式（每条 / group commit）
+1. journal：append、read、CRC、截断尾部、持久性模式（P1 先每条 fsync；group commit 后置）
 2. 状态机：`Workflow` trait、命令生成、重放、非确定性检测
 3. 活动执行器：超时、重试、退避、幂等键
 4. 定时器：SetTimer / TimerFired
@@ -49,6 +49,7 @@
 - 20 个崩溃点 × 100 次运行，不变量违反 = 0
 - 同一 journal 重放 100 次，状态哈希一致
 - 尾部半条记录能截断，且不影响之前的记录
+- 已 ack 的事件在模拟掉电下不丢：`durable` 每条 fsync；macOS 覆盖 `F_FULLFSYNC`
 - 同一套 conformance 测试能跑在 durable runtime 和内存适配器上
 - `cargo clippy -D warnings` 干净
 

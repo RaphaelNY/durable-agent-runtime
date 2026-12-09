@@ -30,10 +30,10 @@ Agent 帮用户订酒店：
 - `idempotency_key = hash(run_id, step_id)`，重试复用，不包含 `attempt`。
 - 事件里的 `seq` 是重放顺序的唯一依据。
 - 已完成 activity 的结果从 journal 复用，重放不再次调用外部系统。
-- `ActivityScheduled` 必须在调用对应 activity 之前 append 并按 ADR-0009 的持久性策略落盘；否则会出现矩阵未覆盖的“副作用已发生、调度事件未持久化”边界。
+- `ActivityScheduled` 必须在调用对应 activity 之前 append 并按 ADR-0010 的持久性策略落盘；否则会出现矩阵未覆盖的“副作用已发生、调度事件未持久化”边界。
 - 本文假设进入每个崩溃点时，之前的事件都已按持久性策略落盘；否则问题会退化为更早的崩溃点。
 - 索引是派生视图：可以落后、可以重建，不阻塞写路径。
-- 持久性承诺（进程崩溃 vs 掉电）尚未定稿，见 ADR-0009；本文的 CP3/CP6 依赖该决定。
+- 持久性承诺见 ADR-0010：已 ack 的事件掉电安全，未 ack 的事件可能丢失；本文的 CP3/CP6 按此定义。
 
 ## 3. 正常事件序列
 
@@ -117,7 +117,7 @@ sequenceDiagram
 | --- | --- | --- | --- | --- | --- |
 | CP1 | `ActivityScheduled(s2)` append 之前 | journal 尾部是 seq 2；没有 s2 的调度事件 | 重放到 seq 2；Workflow 重新发出命令；写 seq 3 后调用酒店 API | 否；崩溃前未调用，恢复后只调用一次 | append 调用前 `kill -9` |
 | CP2 | append 写入过程中 | journal 尾部是半条 `ActivityScheduled(s2)`；CRC 不匹配 | 截断到 seq 2 末尾；重放后重新写 seq 3 | 否；酒店 API 未调用，恢复后只调用一次 | 写一半后 `kill -9` |
-| CP3 | append 返回后、fsync 之前 | 记录可能只在页缓存；是否落盘取决于持久性模型 | 完整→按 seq 3 继续；缺失→同 CP1；半条→同 CP2 | 否；酒店 API 未调用，恢复后只调用一次 | fsync 前 `kill -9`，分别模拟完整/缺失/半条 |
+| CP3 | append 写入后、fsync 之前 | 记录可能只在页缓存；是否落盘取决于持久性模型 | 完整→按 seq 3 继续；缺失→同 CP1；半条→同 CP2 | 否；酒店 API 未调用，恢复后只调用一次 | fsync 前 `kill -9`，分别模拟完整/缺失/半条 |
 | CP4 | fsync 成功、`hotel.book` 调用之前 | 调度事件已持久化；酒店 API 未调用 | 重放到 seq 3；s2 已调度未完成；重新调度 activity | 否；崩溃前未调用，恢复后只调用一次 | activity 调用前 `kill -9` |
 | CP5 | `hotel.book` 返回成功、`ActivityCompleted(s2)` 之前 | 酒店已下单；journal 没有完成事件，也没有 `booking_id` | 重放到 seq 3；s2 pending；用同一幂等键重新调用 | 可能；调用 2 次，靠幂等键收敛为 1 次下单（外部支持时） | activity 返回后 `kill -9` |
 | CP6 | `ActivityCompleted(s2)` 写入后、fsync 之前 | 完成事件可能未持久化；酒店已下单 | 完整→复用结果；缺失/半条→按 pending 重试 | 可能；缺失/半条时调用 2 次，靠幂等键收敛 | completion 写后 `kill -9` |
@@ -172,12 +172,12 @@ sequenceDiagram
 - 截断本身再崩：截断是幂等的。只要只向“最后一条已验证记录的末尾”收缩，重启后会再次检测并截断，不会伤到更早的记录。
 - 边界：只处理尾部损坏。如果 CRC 失败发生在文件中间（后面还有有效记录），不能截断，必须报错停止——否则会丢掉后面的有效事件。
 
-### CP3：append 返回后、fsync 之前
+### CP3：append 写入后、fsync 之前
 
 #### CP3 崩溃瞬间
 
 - `ActivityScheduled(s2)` 已经写入，但尚未 fsync。
-- 进程崩溃时页缓存通常还在；掉电时可能丢失。行为取决于 ADR-0009 的持久性承诺。
+- 进程崩溃时页缓存通常还在；掉电时可能丢失。ADR-0010：CP3 尚未 ack，三种磁盘状态都可能出现。
 - 酒店 API 没有被调用。
 
 #### CP3 结论
@@ -190,9 +190,9 @@ sequenceDiagram
 - 下一步：三种情况收敛到同一状态：seq 3 存在且 s2 未完成 → Engine 调度 `hotel.book`。恢复后酒店 API 只调用一次。
 - 重复副作用：否。CP3 在 activity 调用之前，酒店 API 从未被调用；这里不依赖幂等键去重（但键仍要带）。
 - 不变量：journal 是唯一事实来源；重放确定性；尾部损坏可截断；恢复对“记录完整/缺失/半条”三种状态都必须安全。
-- 测试方法：在 append 返回后、fsync 前 `kill -9`；分别构造三种磁盘状态（完整、缺失、半条），断言最终状态一致、seq 3 只出现一次、酒店 mock 调用次数 = 1。
+- 测试方法：在 write 返回后、fsync 前 `kill -9`（测试钩子）；分别构造三种磁盘状态（完整、缺失、半条），断言最终状态一致、seq 3 只出现一次、酒店 mock 调用次数 = 1。
 - 关键前提：Engine 在调用 activity 前必须完成调度事件的持久化（见 §2 约定）；否则 CP3 会和 CP5 重叠，矩阵需要增加“副作用已发生、调度事件未持久化”的点。
-- ADR-0009：`kill -9` 时页缓存仍在，记录通常完整；掉电时可能缺失或撕裂。项目承诺哪一级持久性，决定 CP3 的测试要覆盖哪些磁盘状态。
+- ADR-0010：`kill -9` 时页缓存仍在，记录通常完整；掉电时可能缺失或撕裂。已 ack 的事件掉电安全；CP3 尚未 ack，所以测试必须覆盖完整/缺失/半条三种状态。
 
 ### CP4：fsync 成功、`hotel.book` 调用之前
 
@@ -270,7 +270,7 @@ sequenceDiagram
 - 顺序约束：必须先让 upsert 持久化，再推进 checkpoint。反过来（checkpoint 先写、upsert 未持久化）会丢 episode；重启后 checkpoint 说已消费，但索引里没有。
 - 前提：索引要么持久化，要么能从快照/journal 重建；checkpoint 只能记录已经持久化的索引进度。
 - 确定性要求：projector 对同一事件必须产出同样的 episode 内容，embedder 对同样内容必须产出同样的向量；否则重复投影会覆盖成不同向量。
-- watermark 语义：崩溃后索引可能领先于 checkpoint；查询返回的 watermark 应理解为“至少消费到这里”的下界，不是索引的精确位置，除非 ADR-0008 另行定义。
+- watermark 语义：崩溃后索引可能领先于 checkpoint；查询返回的 watermark 应理解为“至少消费到这里”的下界，不是索引的精确位置，除非 ADR-0009 另行定义。
 - 实现提示：HNSW 层需要支持按 `episode_id` 覆盖同一节点；如果底层只能追加，使用 tombstone + 周期性重建，并在查询时按 `episode_id` 去重。
 
 ### CP8：索引快照写入过程中
@@ -303,11 +303,11 @@ sequenceDiagram
 - [ ] journal 尾部半条记录可被检测并截断到最后一条完整记录。
 - [ ] 索引是派生视图：可以落后、可以重建，任何时刻都不能反向影响执行引擎。
 
-## 7. 未决问题
+## 7. 相关 ADR
 
-这些问题会直接改变 CP3/CP6/CP7/CP8 的答案，需要在对应 ADR 里定稿：
+ADR-0010 已定稿；其余会直接改变 CP3/CP6/CP7/CP8 的答案，需要在对应 ADR 里定稿：
 
-- ADR-0009：持久性承诺是“进程崩溃安全”还是“掉电安全”？fsync 在 Linux/macOS 上分别意味着什么？
-- ADR-0006：journal 分帧用 JSONL+CRC 还是二进制帧？截断规则是什么？
-- ADR-0007：payload 内联还是 blob？blob 写入失败时事件怎么写？
-- ADR-0008：checkpoint 如何原子落盘？watermark 用什么位置表示？
+- ADR-0010（已定稿）：已 ack 的事件掉电安全；Linux `fsync`，macOS `fsync` + `F_FULLFSYNC`；未 ack 的事件可能丢失。
+- ADR-0007：journal 分帧用 JSONL+CRC 还是二进制帧？截断规则是什么？
+- ADR-0008：payload 内联还是 blob？blob 写入失败时事件怎么写？
+- ADR-0009：checkpoint 如何原子落盘？watermark 用什么位置表示？

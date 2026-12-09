@@ -93,7 +93,7 @@ workflow activity: memory.search
 
 ## 4. 一致性模型
 
-- **Journal**：单写者、顺序追加；`durable` 模式下每次 append 后 fsync，`group-commit` 模式下批量 fsync。恢复只保证"最后一条完整记录之前"的状态。
+- **Journal**：单写者、顺序追加；`durable` 模式下每次 append 后 fsync，`group-commit` 模式下批量 fsync；两种模式都只在 fsync 成功后向调用方 ack。已 ack 的事件承诺掉电安全（Linux `fsync`；macOS `fsync` + `F_FULLFSYNC`）；未 ack 的事件可能丢失。恢复只保证"最后一条完整记录之前"的状态。
 - **Engine state**：从 journal 确定性重放；同一 journal 的状态哈希必须一致。
 - **Memory index**：最终一致。`watermark` 表示索引已消费到的位置；查询结果可能落后于最新 journal。
 - **读己之写**：默认不保证。工作流如果在同一个 run 里刚写入记忆就查询，可能查不到；需要显式等待 watermark 或使用 `as_of` 语义。
@@ -103,7 +103,7 @@ workflow activity: memory.search
 | 失败 | 影响 | 处理 |
 | --- | --- | --- |
 | 进程崩溃 | 未完成的 run 暂停 | 重启恢复，重放 journal |
-| 磁盘满 / fsync 失败 | append 失败 | 拒绝推进 run；向上返回可重试错误 |
+| 磁盘满 / fsync 失败 | append 失败 | 拒绝推进 run；返回可重试错误；恢复按连续前缀截断 |
 | journal 尾部损坏 | 最后一条不完整 | 截断；记录告警 |
 | activity 超时 | 步骤失败 | 按策略重试；超过上限则 run 失败 |
 | activity 重复执行 | 可能重复副作用 | 幂等键；文档明确"至少一次" |
