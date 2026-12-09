@@ -56,6 +56,7 @@ Agent 的一次运行往往很长、很贵、带副作用：调用模型、查�
 3. journal 尾部半条记录可被检测并截断到最后一条完整记录。
 4. 索引是派生视图：可以落后、可以重建，任何时刻都不能反向影响执行引擎。
 5. 查询能返回自己的 watermark（索引已消费到哪），让调用方知道数据新鲜度。
+6. 已 ack 的 journal 事件掉电安全：`durable` 每条 fsync，`group-commit` 批次 fsync；macOS 使用 `F_FULLFSYNC`。未 ack 的事件可能丢失。
 
 ## 非目标
 
