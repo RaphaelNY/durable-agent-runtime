@@ -161,7 +161,7 @@ P1 需要 `journal dump` / reader：
 ## 参考
 
 - ADR-0010：持久性模型
-- ADR-0006：事件信封与 `seq`/`schema_version`（待写）
+- ADR-0006：事件信封、身份与 `schema_version`（已定稿）
 - `docs/CONTRACTS.md` §3
 - `docs/CRASH_MATRIX.md` 的 CP2/CP3/CP6
 - GitHub issue #2

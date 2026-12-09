@@ -6,16 +6,18 @@
 
 ```rust
 struct EventEnvelope {
-    event_id: EventId,      // 全局唯一；建议 ULID 或 (run_id, seq) 的稳定哈希
-    run_id: RunId,
+    event_id: EventId,      // ULID，append 时生成一次
+    run_id: RunId,          // ULID
     seq: u64,               // 每个 run 内单调递增，从 0 开始
-    ts_ms: u64,             // 事件产生时间；测试用注入时钟
-    schema_version: u16,    // 从 1 开始
+    ts_ms: u64,             // 注入 Clock，Unix epoch ms；只用于展示/定时器
+    schema_version: u16,    // 从 1 开始；规则见 ADR-0006
     kind: EventKind,
 }
 ```
 
 `seq` 是重放顺序的唯一依据；`ts_ms` 只用于展示和定时器，不参与排序。
+
+> 已定稿：见 [ADR-0006](decisions/0006-event-envelope.md)。EventId/RunId = ULID；seq 规则、ts_ms 注入时钟、schema_version 升级规则和 wire format 都在 ADR-0006。
 
 ## 2. 事件类型（草案）
 
@@ -66,6 +68,8 @@ enum EventKind {
 - 日志里存 digest，不存明文参数/结果；大 payload 放 blob store，小 payload 可以内联（见开放问题 1）。
 - `error_class` 是稳定枚举/短字符串，便于统计和重试策略；不要存完整错误栈。
 - 新增字段必须向后兼容；删除/改语义必须升 `schema_version`。
+
+> 事件字段与 wire format 见 ADR-0006；Digest/BlobRef 的表示见 ADR-0008。
 
 ## 3. Journal 记录分帧
 
