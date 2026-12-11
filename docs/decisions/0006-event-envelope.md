@@ -103,7 +103,7 @@ struct EventEnvelope {
 | --- | --- |
 | `RunStarted` | `workflow: String`, `input_digest: Digest` |
 | `ActivityScheduled` | `step_id: StepId`, `name: String`, `params_digest: Digest`, `idempotency_key: String`, `timeout_ms: u64`, `max_attempts: u32` |
-| `ActivityCompleted` | `step_id: StepId`, `attempt: u32`, `result_digest: Digest`, `result_ref: Option<BlobRef>` |
+| `ActivityCompleted` | `step_id: StepId`, `attempt: u32`, `result_digest: Digest`, `result_inline: Option<Vec<u8>>`, `result_ref: Option<BlobRef>` |
 | `ActivityFailed` | `step_id: StepId`, `attempt: u32`, `error_class: ErrorClass`, `retry_at_ms: Option<u64>` |
 | `TimerSet` | `timer_id: TimerId`, `fire_at_ms: u64` |
 | `TimerFired` | `timer_id: TimerId` |
@@ -121,7 +121,7 @@ wire format：
 - `schema_version`：JSON number。
 - `kind`：嵌套对象 `{"type": "...", ...}`。
 - `error_class`：小写稳定字符串（见第 5 节）。
-- `Digest` / `BlobRef`：见 ADR-0008。
+- `Digest`：BLAKE3-256 的 64 字符小写十六进制字符串；`BlobRef` 为 `{ digest, size }`；`result_inline` 用 base64 编码（阈值与写入顺序见 ADR-0008）。
 
 ### 8. state_hash 与状态推进
 
@@ -144,7 +144,7 @@ wire format：
 - 变复杂：`Clock` trait 与 ULID 依赖进入 schema crate；迁移函数需要长期维护。
 - ULID 的墙钟回拨不影响排序（排序只用 `seq`），但影响 `event_id` 的时间有序性——可接受。
 - `idempotency_key` 的字节编码和 hash 算法必须固定；换算法等于换 ID，不能悄悄做。
-- 关联：分帧见 ADR-0007；Digest 算法与 payload 存储见 ADR-0008；Clock 形状见 ADR-0011。
+- 关联：分帧见 ADR-0007；Digest 算法与 payload 存储见 ADR-0008；checkpoint、水位线与状态快照版本见 ADR-0009；Clock 形状见 ADR-0011。
 
 ## 参考
 

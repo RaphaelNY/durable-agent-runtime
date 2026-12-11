@@ -39,7 +39,8 @@ enum EventKind {
         step_id: StepId,
         attempt: u32,
         result_digest: Digest,
-        result_ref: Option<BlobRef>,
+        result_inline: Option<Vec<u8>>, // 小结果内联，阈值见 ADR-0008
+        result_ref: Option<BlobRef>,    // 大结果走内容寻址 blob
     },
     ActivityFailed {
         step_id: StepId,
@@ -65,11 +66,13 @@ enum EventKind {
 
 约定：
 
-- 日志里存 digest，不存明文参数/结果；大 payload 放 blob store，小 payload 可以内联（见开放问题 1）。
+- 小结果（`result_inline`）直接内联进事件，保证重放零额外 I/O；大结果先写内容寻址 blob 并 fsync，成功后才 append 带 `result_ref` 的事件。
+- 重放时 `on_event` 保持纯同步：由 Engine 在读日志侧解析 `result_ref`、按 `result_digest` 校验内容后交给 Workflow，Workflow 不直接访问 blob store。
+- 先写事件后写 blob 会在崩溃后留下悬空引用，禁止该顺序；先写 blob 崩溃只会留下可清理的孤儿 blob。
 - `error_class` 是稳定枚举/短字符串，便于统计和重试策略；不要存完整错误栈。
 - 新增字段必须向后兼容；删除/改语义必须升 `schema_version`。
 
-> 事件字段与 wire format 见 ADR-0006；Digest/BlobRef 的表示见 ADR-0008。
+> 事件字段与 wire format 见 ADR-0006；Digest/BlobRef 的表示、`result_inline` 8 KiB 阈值与 blob 写入顺序已定稿，见 [ADR-0008](decisions/0008-payload-and-blob.md)。
 
 ## 3. Journal 记录分帧
 
@@ -115,13 +118,24 @@ enum Command {
 - 定时器只能通过 `SetTimer` 命令和 `TimerFired` 事件推进。
 - 活动结果只能来自 `ActivityCompleted` 事件，不能直接调用外部系统。
 - 重放时，`on_event` 返回的命令序列必须与历史记录一致；不一致就是非确定性，必须报错而不是继续。
+- **重放错误分类**：重放期的命令不匹配返回 `ReplayError::NonDeterministic`（携带 `seq`、期望命令与实际命令），Engine 暂停该 run 并保留原日志，**不追加 `RunFailed`**，以便回滚代码后继续恢复。业务失败只能由 Workflow 显式返回 `Command::FailRun`，才落盘 `RunFailed`。
+- **单写者事件循环**：每个 run 的外部输入（Activity 完成、定时器、取消/审批信号）汇入同一队列，统一分配 `seq`、append、调用 `on_event`；Worker 只回传消息，不直接修改 `Workflow::State`。
+- **单步命令批处理（P1 group commit 阶段）**：同一次 `on_event` 产出的多条命令可合并为一批写入并只 fsync 一次；重放时按顺序做前缀匹配，已落盘的跳过、未落盘的补写。任何 Activity 在其 `ActivityScheduled` 所在批次 fsync 成功前不得派发。
 
 ## 5. Activity 契约
 
 ```rust
+enum Idempotency {
+    ReadOnly,             // 无副作用，可任意自动重试
+    KeyedWrite,           // 支持幂等键，携带同一 idempotency_key 自动重试
+    NonIdempotentWrite,   // 不支持幂等键的写操作（如任意 Shell、无去重发信）
+}
+
 trait Activity {
     type Input: DeserializeOwned;
     type Output: Serialize;
+
+    fn idempotency(&self) -> Idempotency;
 
     fn execute(&self, ctx: &ActivityContext, input: Self::Input) -> Result<Self::Output>;
 }
@@ -131,9 +145,10 @@ trait Activity {
 
 - **至少一次**：崩溃恢复后，未记录完成的活动会被重新调度，可能执行两次。
 - **幂等键**：`idempotency_key = hash(run_id, step_id)`，重试复用同一个键；外部系统用它去重。
-- **超时**：由执行器按 `timeout_ms` 强制；超时记为 `ActivityFailed`，是否重试由策略决定。
-- **取消**：尽力而为；不保证副作用已停止。
-- **结果**：完成后写 `ActivityCompleted`，结果存 digest + blob ref；重放时直接复用，不再执行。
+- **超时与结果未知**：超时或连接中断时，请求可能已在服务端提交（与 CP5 同属结果未知窗口）。`ReadOnly` 与 `KeyedWrite` 自动重试；`NonIdempotentWrite` 仅在请求确定未发出时自动重试，结果未知时暂停并等待重试策略或人工裁决。
+- **取消**：尽力而为；不保证副作用已停止。取消后 Worker 若仍返回完成结果，Engine 记录事实事件，状态机按当前 run 状态决定是否采纳。
+- **结果**：完成后写 `ActivityCompleted`，小结果内联、大结果存 digest + blob ref（先落盘 blob）；重放时直接复用，不再执行。
+- **三阶段意图日志（后续可选，P1 不实现）**：增加 `ActivityStarted { step_id, attempt }`（fsync 后再发起调用），可把“已调度未派发”与“已派发结果未知”区分开，让非幂等写工具在派发前崩溃时也能自动重试。每次调用多一次 fsync，且仅覆盖派发前窗口，收益偏窄；待出现远程 worker、长排队派发或非幂等工具占比较高等场景再评估（新增事件类型需升 `schema_version`）。
 
 不要承诺"exactly-once 副作用"。正确表述是：**至多一次重放复用 + 至少一次执行 + 幂等键**。
 
@@ -164,7 +179,7 @@ struct Checkpoint {
 }
 ```
 
-> 位置建议用 `JournalPosition { segment_id, offset }`，不要只存裸 offset；见 ADR-0007 §6，ADR-0009 定稿。
+> 位置用 `JournalPosition { segment_id, offset }`，不存裸 offset；checkpoint 原子写、watermark 下界语义与状态快照版本已定稿，见 [ADR-0009](decisions/0009-checkpoint-and-watermark.md)。
 
 索引规则：
 
@@ -191,15 +206,15 @@ struct Checkpoint {
 
 | # | 问题 | 建议默认 | 影响 |
 | --- | --- | --- | --- |
-| 1 | 参数/结果是内联还是 blob？ | 小 payload（≤64KiB）内联，大 payload 走内容寻址 blob | journal 大小、恢复速度 |
+| 1 | 参数/结果是内联还是 blob？ | 已定稿（ADR-0008）：≤8 KiB 内联，大结果走内容寻址 blob（先 fsync blob 再写事件，重放由 Engine 校验解析） | journal 大小、恢复速度 |
 | 2 | 分帧用 JSONL+CRC 还是二进制？ | MVP 用 JSONL+CRC；保留切换二进制的接口 | 调试性、性能 |
 | 3 | 日志是否截断？索引 offset 怎么对齐？ | MVP 不截断；索引存稳定 episode id + episode store，后续再加保留策略 | 最容易埋雷 |
 | 4 | episode 的稳定 ID 是什么？ | `hash(run_id, seq)`；同一事件重复投影得到同一 ID | 幂等、去重 |
 | 5 | embedding 从哪来？ | 测试用确定性 hash embedding（64 维）；生产可替换 provider | 可测性、外部依赖 |
-| 6 | 查询一致性？ | 最终一致 + watermark；提供 `wait_for_watermark` | 读己之写 |
+| 6 | 查询一致性？ | 已定稿（ADR-0009）：最终一致 + watermark（已持久化消费进度的下界）；提供 `wait_for_watermark` | 读己之写 |
 | 7 | 删除怎么处理？ | HNSW tombstone + 周期性重建 | 召回率、内存 |
-| 8 | 快照如何原子？ | 临时文件 + fsync + rename + 校验和 | 崩溃恢复 |
-| 9 | 并发模型？ | journal 单写者；indexer 单写者；查询多读者（快照/RwLock） | 锁粒度 |
+| 8 | 快照如何原子？ | 已定稿（ADR-0009）：临时文件 + fsync + rename + 父目录 fsync + 校验和；run 快照带 `workflow_version` / `state_schema_version` | 崩溃恢复 |
+| 9 | 并发模型？ | journal 单写者；每个 run 单写者事件循环；indexer 单写者；查询多读者（快照/RwLock） | 锁粒度 |
 | 10 | 时间怎么注入？ | `Clock` trait；测试用可控时钟 | 可复现性 |
 | 11 | schema 升级策略？ | 只加字段；语义变更升版本并写迁移函数 | 重放兼容 |
 | 12 | 故障注入怎么做？ | 子进程 + 在写入边界 `kill -9`；测试钩子在 fsync 前后 | 验证强度 |

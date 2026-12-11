@@ -22,12 +22,12 @@
 
 - [ ] 事件类型定稿：字段、digest、错误分类、schema_version
 - [ ] journal 分帧定稿：JSONL+CRC 还是二进制；尾部损坏怎么处理
-- [ ] 状态机契约：`on_event` 的确定性规则、命令与历史匹配
-- [ ] Activity 契约：幂等键、重试、超时、取消
+- [ ] 状态机契约：`on_event` 的确定性规则、命令与历史匹配；区分 `ReplayError::NonDeterministic`（暂停保留日志）与业务 `FailRun`
+- [ ] Activity 契约：幂等键、重试、超时、取消；按 `ReadOnly / KeyedWrite / NonIdempotentWrite` 定义结果未知时的重试边界
 - [ ] 索引契约：episode id、checkpoint、watermark、重建
-- [ ] 8 个崩溃点的期望行为
-- [ ] 数据模型：payload 内联 vs blob，日志是否截断
-- [ ] 写 2–3 篇 ADR
+- [ ] 8 个崩溃点的期望行为（补充 blob 写入顺序与超时重试路径）
+- [x] 数据模型：payload 内联阈值、内容寻址 blob 先落盘再写事件、日志是否截断（ADR-0008：≤8 KiB 内联；MVP 不截断）
+- [x] 写 2–3 篇 ADR（已补齐 ADR-0008 payload/blob 与 ADR-0009 checkpoint 原子性）
 
 **验收**：不看代码，能画出一条完整事件序列和 8 个崩溃点的恢复结果。
 
@@ -37,11 +37,11 @@
 
 **实现**：
 
-1. journal：append、read、CRC、截断尾部、持久性模式（P1 先每条 fsync；group commit 后置）
-2. 状态机：`Workflow` trait、命令生成、重放、非确定性检测
-3. 活动执行器：超时、重试、退避、幂等键
+1. journal：append、read、CRC、截断尾部、持久性模式（P1 先每条 fsync；group commit 后置，支持单次状态跃迁的多命令批量落盘与前缀匹配）
+2. 状态机：`Workflow` trait、命令生成、重放、非确定性检测（`NonDeterministic` 只暂停不写日志）、单写者事件循环
+3. 活动执行器：超时、重试、退避、幂等键、按幂等能力分级处理结果未知
 4. 定时器：SetTimer / TimerFired
-5. 崩溃注入：子进程 + 在写入边界 `kill -9`
+5. 崩溃注入：子进程 + 在写入边界 `kill -9`，覆盖 blob 先写与超时重试边界
 6. execution API：start / signal / query / cancel / capabilities + 内存适配器 + conformance suite v0
 
 **验收**：
@@ -137,6 +137,7 @@
 - 本地 embedding（小模型或 API，不进关键路径）
 - HTTP 查询接口
 - 日志保留 / 分层存储
+- 三阶段意图日志（`ActivityStarted`）：缩小非幂等写工具的崩溃不确定窗口；每次调用多一次 fsync，触发条件为远程 worker、长排队派发或非幂等工具占比较高
 - 引入 SurrealDB（需先 spike + ADR，2026-12 评估结论：适配性高，Rust 原生可嵌入，HNSW 参数与 `VectorIndex` trait 对齐）
   - **推荐形态**：`SurrealVectorIndex` 作为 `VectorIndex` trait 的第二个实现（嵌入式，藏在 trait 后面，角色 A），不替换自写 HNSW；P3 benchmark 加入"自写 HNSW vs SurrealDB HNSW vs 暴力索引"三方对照
   - 备选：episode store / metadata 存储
