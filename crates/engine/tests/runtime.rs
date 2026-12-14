@@ -1,118 +1,23 @@
 //! 单写者事件循环测试：验证“先持久化再派发命令”、重启重发未完成活动且不重复写调度事件、
 //! 运行结束退出循环，以及非确定性分歧时保留原日志（CONTRACTS §4）。
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
+use common::{BookHotel, run_a, scheduled, started};
 use engine::journal::Journal;
 use engine::replay::ReplayError;
-use engine::run_loop::{EngineCommand, RunError, RunInput, spawn_run_loop};
-use schema::{
-    Command, Digest, EventEnvelope, EventId, EventKind, IdempotencyKey, RunId, Workflow,
-    WorkflowError, canonical_state_hash,
-};
-use serde::{Deserialize, Serialize};
+use engine::runtime::{EngineCommand, RunError, RunInput, spawn_run_loop};
+use schema::EventKind;
 use tokio::sync::mpsc;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct HotelState {
-    decision: Option<Vec<u8>>,
-    booking: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Default)]
-struct BookHotel {
-    state: HotelState,
-    drift: bool,
-}
-
-impl Workflow for BookHotel {
-    type State = HotelState;
-
-    fn on_event(&mut self, event: &EventEnvelope) -> Result<Vec<Command>, WorkflowError> {
-        let params: &[u8] = if self.drift { b"decide-v2" } else { b"decide" };
-        match &event.kind {
-            EventKind::RunStarted { .. } => Ok(vec![Command::ScheduleActivity {
-                step_id: 1,
-                name: "llm.decide".to_string(),
-                params: params.to_vec(),
-                timeout_ms: 5_000,
-                max_attempts: 3,
-            }]),
-            EventKind::ActivityCompleted {
-                step_id: 1,
-                result_inline: Some(bytes),
-                ..
-            } => {
-                self.state.decision = Some(bytes.clone());
-                Ok(vec![Command::ScheduleActivity {
-                    step_id: 2,
-                    name: "hotel.book".to_string(),
-                    params: b"book".to_vec(),
-                    timeout_ms: 5_000,
-                    max_attempts: 3,
-                }])
-            }
-            EventKind::ActivityCompleted {
-                step_id: 2,
-                result_inline: Some(bytes),
-                ..
-            } => {
-                self.state.booking = Some(bytes.clone());
-                Ok(vec![Command::CompleteRun {
-                    result: bytes.clone(),
-                }])
-            }
-            _ => Ok(vec![]),
-        }
-    }
-
-    fn state_hash(&self) -> Digest {
-        canonical_state_hash(&self.state).unwrap()
-    }
-}
-
-fn run_id() -> RunId {
-    RunId::from_ulid("01BX5ZZKBKACTAV9WEVGEMMVRZ").unwrap()
-}
-
-fn started() -> EventEnvelope {
-    EventEnvelope {
-        event_id: EventId::new(),
-        run_id: run_id(),
-        seq: 0,
-        ts_ms: 1_700_000_000_000,
-        schema_version: 1,
-        kind: EventKind::RunStarted {
-            workflow: "book_hotel".to_string(),
-            input_digest: Digest::of_bytes(b"input"),
-        },
-    }
-}
-
-fn scheduled(step_id: u64, name: &str, params: &[u8]) -> EventEnvelope {
-    EventEnvelope {
-        event_id: EventId::new(),
-        run_id: run_id(),
-        seq: 1,
-        ts_ms: 1_700_000_000_001,
-        schema_version: 1,
-        kind: EventKind::ActivityScheduled {
-            step_id,
-            name: name.to_string(),
-            params_digest: Digest::of_bytes(params),
-            idempotency_key: IdempotencyKey::derive(run_id(), step_id).to_string(),
-            timeout_ms: 5_000,
-            max_attempts: 3,
-        },
-    }
-}
 
 #[tokio::test]
 async fn loop_persists_commands_and_processes_activity_results() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
     let mut journal = Journal::create(&path).unwrap();
-    journal.append(&started()).unwrap();
+    journal.append(&started(run_a())).unwrap();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (handle, task) = spawn_run_loop(
@@ -193,9 +98,9 @@ async fn restart_redispatches_pending_activity_without_duplicate_event() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
     let mut journal = Journal::create(&path).unwrap();
-    journal.append(&started()).unwrap();
+    journal.append(&started(run_a())).unwrap();
     journal
-        .append(&scheduled(1, "llm.decide", b"decide"))
+        .append(&scheduled(run_a(), 1, 1, "llm.decide", b"decide"))
         .unwrap();
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -231,9 +136,9 @@ async fn non_deterministic_replay_pauses_without_run_failed_event() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
     let mut journal = Journal::create(&path).unwrap();
-    journal.append(&started()).unwrap();
+    journal.append(&started(run_a())).unwrap();
     journal
-        .append(&scheduled(1, "llm.decide", b"decide"))
+        .append(&scheduled(run_a(), 1, 1, "llm.decide", b"decide"))
         .unwrap();
 
     let result = spawn_run_loop(

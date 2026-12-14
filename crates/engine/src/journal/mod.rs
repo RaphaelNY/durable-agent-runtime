@@ -1,79 +1,29 @@
 //! 全局单写者追加日志（Journal）。
 //!
-//! - **职责**：记录分帧、CRC32C 校验、持久化刷盘、写入序号校验与崩溃恢复扫描。
+//! - **职责**：写入序号校验、崩溃恢复扫描与追加游标管理；分帧与 CRC 见 `codec`，刷盘见 `fsync`。
 //! - **状态**：内存只缓存追加游标 `position` 和各 run 的下一序号 `next_seqs`；磁盘文件是唯一事实来源。
 //!   语义记忆向量索引（HNSW）只是本日志的异步派生视图，允许落后，不影响日志写入。
 //! - **恢复语义**：扫描到第一条无效记录时，若其后不存在有效记录，则截断撕裂尾部并刷盘；
 //!   若其后仍存在有效记录，则返回 `Corruption` 并保留原文件，避免误删后续有效事件。
 
+mod codec;
+mod fsync;
+mod types;
+
+pub use types::{JournalError, JournalPosition, MAX_RECORD_BYTES};
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use codec::{
+    FORMAT_VERSION, Header, MAGIC, decode_record, encode_record, has_valid_record_after, read_line,
+};
+use fsync::{sync_file, sync_parent_dir};
 use schema::{EventEnvelope, RunId};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-/// 单条记录（含 8 位 CRC、空格、JSON 与换行）的最大字节数，来源 ADR-0007。
-/// 更大的结果载荷应先写入内容寻址 blob，事件里只保存引用。
-pub const MAX_RECORD_BYTES: usize = 64 * 1024;
-const MAGIC: &str = "DARJNL01";
-const FORMAT_VERSION: u16 = 1;
 const SCHEMA_VERSION: u16 = 1;
-
-/// 物理日志位置。
-///
-/// `offset` 指向下一条待读（即上一条已验证记录末尾之后）的字节位置。
-/// 全局 Journal 跨 run 的消费进度用 `JournalPosition` 表示，单个 run 的重放顺序用 `seq` 表示。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JournalPosition {
-    pub segment_id: u32,
-    pub offset: u64,
-}
-
-/// Journal 操作错误。
-///
-/// 除 `open` 的尾部截断分支外，任何错误都不会截断或覆盖已有记录；
-/// `append` 返回错误时，调用方不得推进内存状态或发起外部副作用。
-#[derive(Debug, Error)]
-pub enum JournalError {
-    /// 文件读写、刷盘或目录同步失败。
-    #[error("journal io error: {0}")]
-    Io(#[from] io::Error),
-    /// 文件为空、文件头 CRC 损坏或 magic 不匹配。
-    #[error("invalid journal header: {0}")]
-    InvalidHeader(String),
-    /// 文件头的 `format_version` 高于当前实现支持的版本。
-    #[error("unsupported journal format version: {0}")]
-    UnsupportedFormatVersion(u16),
-    /// 事件的 `schema_version` 高于当前实现支持的版本。
-    #[error("unsupported event schema version: {0}")]
-    UnsupportedSchemaVersion(u16),
-    /// 记录中间损坏，或有效前缀内出现序号缺口。
-    #[error("corrupt journal record at offset {offset}: {reason}")]
-    Corruption { offset: u64, reason: String },
-    /// 事件序列化失败。
-    #[error("record codec error: {0}")]
-    Codec(serde_json::Error),
-    /// 编码后的整条记录超过 `MAX_RECORD_BYTES`，未写入任何字节。
-    #[error("record size {size} exceeds limit {max}")]
-    RecordTooLarge { size: usize, max: usize },
-    /// 写入事件的 `seq` 与该 run 的下一期望序号不一致，未写入任何字节。
-    #[error("run {run_id} expected seq {expected}, got {actual}")]
-    SeqMismatch {
-        run_id: RunId,
-        expected: u64,
-        actual: u64,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-struct Header {
-    record_type: String,
-    magic: String,
-    format_version: u16,
-}
 
 /// 单写者追加日志句柄。
 ///
@@ -277,91 +227,6 @@ fn validate_event(
             expected,
             actual: event.seq,
         });
-    }
-    Ok(())
-}
-
-fn encode_record<T: Serialize>(value: &T) -> Result<Vec<u8>, JournalError> {
-    let json = serde_json::to_vec(value).map_err(JournalError::Codec)?;
-    let crc = crc32fast::hash(&json);
-    let mut line = Vec::with_capacity(9 + json.len() + 1);
-    write!(line, "{crc:08x} ").map_err(io::Error::other)?;
-    line.extend_from_slice(&json);
-    // 换行必须是整个缓冲区的最后一个字节，撕裂写才会留下缺换行的可识别尾部。
-    line.push(b'\n');
-    Ok(line)
-}
-
-fn decode_record(line: &[u8]) -> Result<Vec<u8>, String> {
-    if !line.ends_with(b"\n") {
-        return Err("missing trailing newline".to_string());
-    }
-    if line.len() > MAX_RECORD_BYTES {
-        return Err(format!("record exceeds {MAX_RECORD_BYTES} bytes"));
-    }
-    let space = line
-        .iter()
-        .position(|b| *b == b' ')
-        .ok_or_else(|| "missing crc separator".to_string())?;
-    let crc_hex = std::str::from_utf8(&line[..space]).map_err(|e| e.to_string())?;
-    if crc_hex.len() != 8 {
-        return Err("crc must be 8 hex characters".to_string());
-    }
-    let expected_crc = u32::from_str_radix(crc_hex, 16).map_err(|e| format!("invalid crc: {e}"))?;
-    let payload = &line[space + 1..line.len() - 1];
-    if payload.is_empty() {
-        return Err("empty payload".to_string());
-    }
-    // 直接对磁盘原始 JSON 字节重算 CRC，避免反序列化再序列化引入字段顺序或数字格式差异。
-    let actual_crc = crc32fast::hash(payload);
-    if actual_crc != expected_crc {
-        return Err(format!(
-            "crc mismatch: expected {expected_crc:08x}, got {actual_crc:08x}"
-        ));
-    }
-    Ok(payload.to_vec())
-}
-
-fn read_line<R: BufRead>(reader: &mut R) -> Option<io::Result<Vec<u8>>> {
-    let mut line = Vec::new();
-    match reader.read_until(b'\n', &mut line) {
-        Ok(0) => None,
-        Ok(_) => Some(Ok(line)),
-        Err(e) => Some(Err(e)),
-    }
-}
-
-fn has_valid_record_after<R: BufRead>(reader: &mut R) -> io::Result<bool> {
-    while let Some(line) = read_line(reader) {
-        let line = line?;
-        if decode_record(&line)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<EventEnvelope>(&bytes).ok())
-            .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn sync_file(file: &File) -> io::Result<()> {
-    file.sync_all()?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::io::AsRawFd;
-        // macOS 的 fsync 只刷新到设备缓存，F_FULLFSYNC 才保证写入非易失介质（ADR-0010）。
-        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
     }
     Ok(())
 }

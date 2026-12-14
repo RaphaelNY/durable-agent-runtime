@@ -1,40 +1,17 @@
 //! Journal 正常读写与崩溃恢复测试：覆盖 CP1（写入前崩溃）、CP2（撕裂尾部截断）、
 //! CP3（刷盘前完整/缺失分支）、CP4（调度落盘后崩溃）、中间损坏拒绝与 64 KiB 上限（ADR-0007、ADR-0010）。
 
+mod common;
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use common::{envelope, run_a, run_b};
 use engine::journal::{Journal, JournalError, MAX_RECORD_BYTES};
-use schema::{Digest, EventEnvelope, EventId, EventKind, IdempotencyKey, RunId};
-
-fn run_a() -> RunId {
-    RunId::from_ulid("01BX5ZZKBKACTAV9WEVGEMMVRZ").unwrap()
-}
-
-fn run_b() -> RunId {
-    RunId::from_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap()
-}
-
-fn envelope(run_id: RunId, seq: u64) -> EventEnvelope {
-    EventEnvelope {
-        event_id: EventId::new(),
-        run_id,
-        seq,
-        ts_ms: 1_700_000_000_000 + seq,
-        schema_version: 1,
-        kind: EventKind::ActivityScheduled {
-            step_id: seq + 1,
-            name: "llm.decide".to_string(),
-            params_digest: Digest::of_bytes(b"params"),
-            idempotency_key: IdempotencyKey::derive(run_id, seq + 1).to_string(),
-            timeout_ms: 5_000,
-            max_attempts: 3,
-        },
-    }
-}
+use schema::{Digest, EventEnvelope, EventKind};
 
 fn encode_line(event: &EventEnvelope) -> Vec<u8> {
     let json = serde_json::to_vec(event).unwrap();
