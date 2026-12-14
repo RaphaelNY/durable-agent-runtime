@@ -6,3 +6,5 @@
 //! - **并发模型**：Journal 为单写者顺序追加；接入 Tokio 时由调用方通过 `spawn_blocking` 串行化磁盘与刷盘操作。
 
 pub mod journal;
+pub mod replay;
+pub mod run_loop;

@@ -5,6 +5,10 @@
 //! - **线格式**：JSON；`EventKind` 以 `"type"` 字段作为内部标签；摘要固定使用 BLAKE3-256。
 //! - **演进规则**：不影响重放语义的可选字段可缺省解析；改语义、加必填字段或新增事件类型必须升 `schema_version`。
 
+mod workflow;
+
+pub use workflow::{Command, Snapshot, Workflow, WorkflowError, canonical_state_hash};
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -22,7 +26,7 @@ pub type StepId = u64;
 /// 定时器标识符，由工作流状态机分配，配合 `TimerSet` / `TimerFired` 推进时间。
 pub type TimerId = u64;
 
-/// 标识符与摘要解析错误。
+/// 标识符、摘要与状态快照解析错误。
 #[derive(Debug, Error)]
 pub enum SchemaError {
     /// ULID 字符串长度或字符非法。
@@ -31,6 +35,9 @@ pub enum SchemaError {
     /// 摘要长度偏离 64 位，或包含大写及非十六进制字符。
     #[error("digest must be 64 lowercase hex characters")]
     InvalidDigest,
+    /// 状态快照 JSON 序列化或反序列化失败。
+    #[error("snapshot codec error: {0}")]
+    Codec(#[from] serde_json::Error),
 }
 
 macro_rules! ulid_id {
@@ -244,22 +251,33 @@ pub enum ErrorClass {
 pub enum EventKind {
     /// 运行开始，记录工作流名称与输入摘要。
     RunStarted {
+        /// 工作流定义名称。
         workflow: String,
+        /// 运行输入的 BLAKE3-256 摘要。
         input_digest: Digest,
     },
     /// 两阶段意图日志的第一阶段：调度意图。`idempotency_key` 在调度时派生并固化。
     ActivityScheduled {
+        /// 工作流步骤标识符。
         step_id: StepId,
+        /// 活动名称，如 `"hotel.book"`。
         name: String,
+        /// 原始参数的 BLAKE3-256 摘要。
         params_digest: Digest,
+        /// 由 `(run_id, step_id)` 派生的幂等键，重试时保持不变。
         idempotency_key: String,
+        /// 单次执行超时时间（毫秒）。
         timeout_ms: u64,
+        /// 最大尝试次数上限。
         max_attempts: u32,
     },
     /// 两阶段意图日志的第二阶段：成功结果。重放时直接复用，不再调用外部系统。
     ActivityCompleted {
+        /// 完成的活动步骤标识符。
         step_id: StepId,
+        /// 本次成功的尝试次数，从 1 开始。
         attempt: u32,
+        /// 原始结果字节的 BLAKE3-256 摘要。
         result_digest: Digest,
         /// 原始结果不超过 8 KiB 时内联存储（base64），与 `result_ref` 必有其一。
         #[serde(
@@ -274,19 +292,37 @@ pub enum EventKind {
     },
     /// 活动失败记录；`retry_at_ms` 存在表示计划重试，为空表示终止重试。
     ActivityFailed {
+        /// 失败的活动步骤标识符。
         step_id: StepId,
+        /// 本次失败的尝试次数，从 1 开始。
         attempt: u32,
+        /// 稳定的错误分类。
         error_class: ErrorClass,
+        /// 下次重试的 Unix 时间戳（毫秒）；为空表示终止重试。
         retry_at_ms: Option<u64>,
     },
     /// 设定定时器，到期时间来自注入时钟，不使用墙钟直接推进状态。
-    TimerSet { timer_id: TimerId, fire_at_ms: u64 },
+    TimerSet {
+        /// 定时器标识符。
+        timer_id: TimerId,
+        /// 计划触发的 Unix 时间戳（毫秒）。
+        fire_at_ms: u64,
+    },
     /// 定时器触发，由 Engine 在到期后写入。
-    TimerFired { timer_id: TimerId },
+    TimerFired {
+        /// 到期的定时器标识符。
+        timer_id: TimerId,
+    },
     /// 运行正常结束。
-    RunCompleted { result_digest: Digest },
+    RunCompleted {
+        /// 运行最终结果的 BLAKE3-256 摘要。
+        result_digest: Digest,
+    },
     /// 业务失败导致的运行终止；代码升级引发的重放分歧禁止写入该事件。
-    RunFailed { error_class: ErrorClass },
+    RunFailed {
+        /// 稳定的错误分类。
+        error_class: ErrorClass,
+    },
 }
 
 /// 事件信封：所有写入 Journal 的事件的统一外层结构。
