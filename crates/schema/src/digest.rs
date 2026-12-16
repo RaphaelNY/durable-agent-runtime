@@ -53,7 +53,7 @@ impl FromStr for Digest {
         }
         let mut out = [0u8; 32];
         // 前置校验已保证长度为 64 且全为小写十六进制字符，这里不会失败。
-        for (i, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+        for (i, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
             let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
             out[i] = (hi << 4) | lo;
