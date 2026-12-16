@@ -48,6 +48,16 @@ pub enum EventKind {
         name: String,
         /// 原始参数的 BLAKE3-256 摘要。
         params_digest: Digest,
+        /// 原始参数不超过 8 KiB 时内联存储（base64），与 `params_ref` 必有其一。
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "optional_base64"
+        )]
+        params_inline: Option<Vec<u8>>,
+        /// 原始参数超过 8 KiB 时引用外部 blob；blob 必须先于本事件落盘并刷盘。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params_ref: Option<BlobRef>,
         /// 由 `(run_id, step_id)` 派生的幂等键，重试时保持不变。
         idempotency_key: String,
         /// 单次执行超时时间（毫秒）。

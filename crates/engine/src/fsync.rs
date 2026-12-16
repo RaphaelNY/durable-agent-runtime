@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 /// 将文件数据与元数据刷入稳定存储；macOS 追加 `F_FULLFSYNC` 确保写入非易失介质。
-pub(super) fn sync_file(file: &File) -> io::Result<()> {
+pub(crate) fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()?;
     #[cfg(target_os = "macos")]
     {
@@ -20,7 +20,7 @@ pub(super) fn sync_file(file: &File) -> io::Result<()> {
 }
 
 /// 同步父目录，保证新建文件或 rename 后的目录项在掉电后不丢失。
-pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }

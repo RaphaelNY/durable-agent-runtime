@@ -6,6 +6,10 @@
 //! - **并发模型**：Journal 为单写者顺序追加；每个 run 由 `runtime` 中的单写者循环串行推进。
 //! - **模块划分**：`journal`（日志存储与恢复）、`replay`（确定性重放）、`runtime`（事件循环与命令派发）。
 
+pub(crate) mod fsync;
+
+pub mod activity;
+pub mod blob;
 pub mod journal;
 pub mod replay;
 pub mod runtime;

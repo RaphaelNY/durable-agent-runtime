@@ -7,7 +7,6 @@
 //!   若其后仍存在有效记录，则返回 `Corruption` 并保留原文件，避免误删后续有效事件。
 
 mod codec;
-mod fsync;
 mod types;
 
 pub use types::{JournalError, JournalPosition, MAX_RECORD_BYTES};
@@ -20,8 +19,9 @@ use std::path::Path;
 use codec::{
     FORMAT_VERSION, Header, MAGIC, decode_record, encode_record, has_valid_record_after, read_line,
 };
-use fsync::{sync_file, sync_parent_dir};
 use schema::{EventEnvelope, RunId};
+
+use crate::fsync::{sync_file, sync_parent_dir};
 
 const SCHEMA_VERSION: u16 = 1;
 

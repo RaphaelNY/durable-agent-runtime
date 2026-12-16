@@ -57,6 +57,8 @@ pub fn scheduled(
             step_id,
             name: name.to_string(),
             params_digest: Digest::of_bytes(params),
+            params_inline: Some(params.to_vec()),
+            params_ref: None,
             idempotency_key: IdempotencyKey::derive(run_id, step_id).to_string(),
             timeout_ms: 5_000,
             max_attempts: 3,
