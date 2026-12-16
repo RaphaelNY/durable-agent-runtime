@@ -7,6 +7,7 @@
 //! - **模块划分**：`journal`（日志存储与恢复）、`replay`（确定性重放）、`runtime`（事件循环、命令派发与定时器调度）。
 
 pub(crate) mod fsync;
+pub(crate) mod test_hooks;
 
 pub mod activity;
 pub mod blob;

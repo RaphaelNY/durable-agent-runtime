@@ -41,6 +41,7 @@ use crate::activity::{ActivityContext, ActivityExecutor, ExecuteError, StoredPay
 use crate::blob::BlobStore;
 use crate::journal::Journal;
 use crate::replay::{PendingActivity, replay};
+use crate::test_hooks::crash_point;
 use timer::TimerScheduler;
 
 /// 事件循环队列的消息形态。
@@ -477,7 +478,22 @@ where
     };
 
     // 输入事件先落盘刷盘，再交给状态机更新内存状态：崩溃在两者之间时，重放会重新消费该事件。
+    match &event.kind {
+        EventKind::ActivityCompleted {
+            result_ref: Some(_),
+            ..
+        } => crash_point("activity_completed_blob_before_event_append"),
+        EventKind::TimerFired { .. } => crash_point("timer_due_before_fired_event_append"),
+        _ => {}
+    }
     lock_journal(journal)?.append(&event)?;
+    match &event.kind {
+        EventKind::ActivityCompleted { .. } => {
+            crash_point("activity_completed_event_after_append");
+        }
+        EventKind::TimerFired { .. } => crash_point("timer_fired_event_after_append"),
+        _ => {}
+    }
     let commands = workflow.on_event(&resolved_event)?;
 
     // 命令按状态机返回顺序逐条落盘并派发；中途崩溃时，已落盘的命令在重放时与历史匹配，
@@ -528,6 +544,9 @@ where
             max_attempts,
         } => {
             let (params_inline, params_ref) = store_payload(blobs, &params)?;
+            if params_ref.is_some() {
+                crash_point("params_blob_before_schedule_event_append");
+            }
             let params_digest = Digest::of_bytes(&params);
             let idempotency_key = IdempotencyKey::derive(run_id, step_id).to_string();
             (
@@ -563,9 +582,17 @@ where
         other => command_to_simple_event(run_id, seq, ts_ms, other),
     };
 
+    match &event.kind {
+        EventKind::ActivityScheduled { .. } => crash_point("schedule_event_before_append"),
+        EventKind::RunCompleted { .. } => crash_point("completion_event_before_append"),
+        _ => {}
+    }
     let mut guard = lock_journal(journal)?;
     guard.append(&event)?;
     drop(guard);
+    if matches!(event.kind, EventKind::ActivityScheduled { .. }) {
+        crash_point("schedule_event_after_append_before_dispatch");
+    }
 
     // 关键顺序：`append` 内部已同步刷盘；刷盘成功后才调用 `sink`、武装定时器并派生执行任务，
     // 保证外部副作用与定时等待一定有已落盘的意图事件可查。
@@ -575,6 +602,7 @@ where
         fire_at_ms,
     } = &engine_cmd
     {
+        crash_point("timer_set_after_append_before_arm");
         timers.arm(*timer_id, *fire_at_ms, clock(), &ctx.handle.tx);
     }
     if let Some(exec) = &ctx.executor {

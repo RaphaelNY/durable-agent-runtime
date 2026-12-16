@@ -16,6 +16,7 @@ use schema::{BlobRef, Digest};
 use ulid::Ulid;
 
 use crate::fsync::{sync_file, sync_parent_dir};
+use crate::test_hooks::crash_point;
 
 /// 基于本地文件系统的内容寻址 blob 存储。
 ///
@@ -56,8 +57,10 @@ impl BlobStore {
             .create_new(true)
             .open(&tmp_path)?;
         tmp_file.write_all(payload)?;
+        crash_point("blob_tmp_written");
         sync_file(&tmp_file)?;
         drop(tmp_file);
+        crash_point("blob_tmp_synced");
 
         // POSIX 下同目录 rename 原子替换目标；Windows 下若并发写者已抢先落盘，复用现有文件即可。
         if let Err(err) = fs::rename(&tmp_path, &target) {
@@ -66,9 +69,11 @@ impl BlobStore {
                 return Err(BlobError::Io(err));
             }
         }
+        crash_point("blob_renamed");
         if let Some(parent) = target.parent() {
             sync_parent_dir(parent)?;
         }
+        crash_point("blob_synced");
         Ok(blob_ref)
     }
 
