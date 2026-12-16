@@ -49,6 +49,8 @@ pub fn replay<W: Workflow>(
                 step_id,
                 name,
                 params_digest,
+                params_inline,
+                params_ref,
                 idempotency_key,
                 timeout_ms,
                 max_attempts,
@@ -60,6 +62,8 @@ pub fn replay<W: Workflow>(
                             step_id: *step_id,
                             name: name.clone(),
                             params_digest: *params_digest,
+                            params_inline: params_inline.clone(),
+                            params_ref: params_ref.clone(),
                             idempotency_key: idempotency_key.clone(),
                             timeout_ms: *timeout_ms,
                             max_attempts: *max_attempts,
@@ -164,6 +168,7 @@ fn command_matches(cmd: &Command, hist: &EventEnvelope) -> bool {
                 idempotency_key,
                 timeout_ms: hist_timeout,
                 max_attempts: hist_attempts,
+                ..
             },
         ) => {
             step_id == hist_step

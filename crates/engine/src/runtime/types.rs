@@ -1,8 +1,10 @@
 //! 单写者调度层的数据结构、命令与错误类型。
 
-use schema::{Digest, ErrorClass, StepId, TimerId, WorkflowError};
+use schema::{BlobRef, Digest, ErrorClass, StepId, TimerId, WorkflowError};
 use thiserror::Error;
 
+use crate::activity::ExecuteError;
+use crate::blob::BlobError;
 use crate::journal::JournalError;
 use crate::replay::{PendingActivity, ReplayError};
 
@@ -20,8 +22,19 @@ pub enum RunInput {
         step_id: StepId,
         /// 本次执行的尝试次数，从 1 开始。
         attempt: u32,
-        /// 原始结果字节；当前上限为 8 KiB，超出返回 `RunError::BlobRequired`。
+        /// 原始结果字节；超过 8 KiB 时由循环先写入 blob store 再记录事件。
         result: Vec<u8>,
+    },
+    /// 大结果活动成功完成，且 blob 已由执行器提前落盘刷盘；循环校验 blob 后写入 `ActivityCompleted`。
+    ActivityCompletedBlob {
+        /// 完成的活动步骤标识符。
+        step_id: StepId,
+        /// 本次执行的尝试次数，从 1 开始。
+        attempt: u32,
+        /// 原始结果字节的 BLAKE3-256 摘要。
+        result_digest: Digest,
+        /// 已落盘的内容寻址引用。
+        result_ref: BlobRef,
     },
     /// 活动失败；`retry_at_ms` 存在表示计划重试。
     ActivityFailed {
@@ -55,6 +68,10 @@ pub enum EngineCommand {
         name: String,
         /// 原始参数的 BLAKE3-256 摘要，执行器据此解析参数内容。
         params_digest: Digest,
+        /// 不超过 8 KiB 的内联参数，与 `params_ref` 必有其一。
+        params_inline: Option<Vec<u8>>,
+        /// 超过 8 KiB 的外部参数引用。
+        params_ref: Option<BlobRef>,
         /// 派生并固化的幂等键，调用外部服务时透传。
         idempotency_key: String,
         /// 单次执行超时时间（毫秒）。
@@ -81,6 +98,15 @@ pub enum EngineCommand {
         /// 稳定的错误分类。
         error_class: ErrorClass,
     },
+    /// 非幂等写活动结果未知或崩溃恢复，已挂起等待人工裁决；不写终止事件，保持 `ActivityScheduled` 悬挂。
+    ActivitySuspended {
+        /// 挂起的活动步骤标识符。
+        step_id: StepId,
+        /// 挂起时的尝试次数。
+        attempt: u32,
+        /// 挂起原因说明。
+        reason: String,
+    },
 }
 
 impl EngineCommand {
@@ -89,6 +115,8 @@ impl EngineCommand {
             step_id: pending.step_id,
             name: pending.name,
             params_digest: pending.params_digest,
+            params_inline: pending.params_inline,
+            params_ref: pending.params_ref,
             idempotency_key: pending.idempotency_key,
             timeout_ms: pending.timeout_ms,
             max_attempts: pending.max_attempts,
@@ -109,9 +137,15 @@ pub enum RunError {
     /// 工作流状态机在处理已落盘事件时返回业务错误。
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
-    /// 活动结果超过 8 KiB 内联上限，需先接入内容寻址 blob store。
-    #[error("activity result exceeds {INLINE_RESULT_LIMIT} bytes; blob store required")]
+    /// 活动结果或参数超过 8 KiB 内联上限，但未配置 blob store。
+    #[error("payload exceeds {INLINE_RESULT_LIMIT} bytes; blob store required")]
     BlobRequired,
+    /// 内容寻址 blob 写入、读取或校验失败。
+    #[error(transparent)]
+    Blob(#[from] BlobError),
+    /// 活动注册表或执行器配置错误。
+    #[error(transparent)]
+    Execute(#[from] ExecuteError),
     /// 事件循环任务已退出或后台任务异常终止，后续输入无法处理。
     #[error("run loop is closed")]
     Closed,

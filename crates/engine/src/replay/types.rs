@@ -1,7 +1,8 @@
 //! 重放层的数据结构、命令签名与错误类型。
 
 use schema::{
-    Command, Digest, ErrorClass, EventEnvelope, EventKind, StepId, TimerId, Workflow, WorkflowError,
+    BlobRef, Command, Digest, ErrorClass, EventEnvelope, EventKind, StepId, TimerId, Workflow,
+    WorkflowError,
 };
 use thiserror::Error;
 
@@ -20,6 +21,10 @@ pub enum CommandSignature {
         name: String,
         /// 活动原始参数的 BLAKE3-256 摘要。
         params_digest: Digest,
+        /// 单次执行超时时间（毫秒）。
+        timeout_ms: u64,
+        /// 最大尝试次数上限。
+        max_attempts: u32,
     },
     /// 设定定时器的签名，对应 `Command::SetTimer` 与 `EventKind::TimerSet`。
     SetTimer {
@@ -47,11 +52,14 @@ impl From<&Command> for CommandSignature {
                 step_id,
                 name,
                 params,
-                ..
+                timeout_ms,
+                max_attempts,
             } => Self::ScheduleActivity {
                 step_id: *step_id,
                 name: name.clone(),
                 params_digest: Digest::of_bytes(params),
+                timeout_ms: *timeout_ms,
+                max_attempts: *max_attempts,
             },
             Command::SetTimer {
                 timer_id,
@@ -77,11 +85,15 @@ impl From<&EventEnvelope> for CommandSignature {
                 step_id,
                 name,
                 params_digest,
+                timeout_ms,
+                max_attempts,
                 ..
             } => Self::ScheduleActivity {
                 step_id: *step_id,
                 name: name.clone(),
                 params_digest: *params_digest,
+                timeout_ms: *timeout_ms,
+                max_attempts: *max_attempts,
             },
             EventKind::TimerSet {
                 timer_id,
@@ -110,6 +122,10 @@ pub struct PendingActivity {
     pub name: String,
     /// 原始参数的 BLAKE3-256 摘要。
     pub params_digest: Digest,
+    /// 不超过 8 KiB 的内联参数。
+    pub params_inline: Option<Vec<u8>>,
+    /// 超过 8 KiB 的外部参数引用。
+    pub params_ref: Option<BlobRef>,
     /// 调度时固化的幂等键，恢复重发时保持不变。
     pub idempotency_key: String,
     /// 单次执行超时时间（毫秒）。

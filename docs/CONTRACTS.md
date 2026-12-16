@@ -137,9 +137,19 @@ trait Activity {
 
     fn idempotency(&self) -> Idempotency;
 
-    fn execute(&self, ctx: &ActivityContext, input: Self::Input) -> Result<Self::Output>;
+    fn execute(
+        &self,
+        ctx: &ActivityContext,
+        input: Self::Input,
+    ) -> impl Future<Output = Result<Self::Output, ActivityError>> + Send;
 }
 ```
+
+实现约定：
+
+- `ActivityScheduled` 与 `ActivityCompleted` 对称携带 `params_inline` / `params_ref`（≤8 KiB 内联，超过先写 blob 再写事件），保证崩溃恢复时能取回完整参数。
+- `ActivityError` 区分 `NotSent`（请求未离开本进程，任何幂等等级均可重试）、`UnknownOutcome`（超时/断连，非幂等写挂起）与 `Permanent`（不重试）。
+- 挂起通过 `EngineCommand::ActivitySuspended` 通知上层，不写终止 `ActivityFailed`，保持 `ActivityScheduled` 悬挂等待人工裁决。
 
 语义：
 
