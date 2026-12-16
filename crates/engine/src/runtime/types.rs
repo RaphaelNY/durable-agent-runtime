@@ -47,7 +47,8 @@ pub enum RunInput {
         /// 下次重试的 Unix 时间戳（毫秒）；为空表示终止重试。
         retry_at_ms: Option<u64>,
     },
-    /// 定时器到期触发，由定时器模块在到达 `fire_at_ms` 后发送。
+    /// 定时器到期触发：由循环内置定时器在到达 `fire_at_ms` 后自动提交；
+    /// 外部也可显式送入，处理时会注销同 id 已武装的内部定时器。
     TimerFired {
         /// 到期的定时器标识符。
         timer_id: TimerId,
@@ -81,7 +82,8 @@ pub enum EngineCommand {
         /// 当前尝试次数，从 1 开始；崩溃恢复重发时为日志推导出的次数。
         attempt: u32,
     },
-    /// 请求定时器模块登记定时器；此时对应的 `TimerSet` 事件已刷盘。
+    /// 对应 `TimerSet` 事件已刷盘；循环内置调度器已按 `fire_at_ms` 武装定时器，此命令同时作为
+    /// 落盘通知交给上层 `sink`，调用方无需再次登记定时器。
     SetTimer {
         /// 定时器标识符。
         timer_id: TimerId,

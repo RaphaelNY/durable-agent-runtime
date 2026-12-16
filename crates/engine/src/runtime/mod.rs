@@ -1,23 +1,28 @@
 //! 每个 run 的单写者事件循环（对应 `ARCHITECTURE.md` 的 Scheduler）。
 //!
-//! - **职责**：串行接收外部输入，统一分配 `seq`、写入 Journal 并刷盘，再驱动 `Workflow::on_event`，
-//!   最后将产生的命令持久化并派发给 `ActivityExecutor` 或上层回调。
-//! - **保存的状态**：循环任务独占持有该 run 的 `Workflow` 实例、`run_id`、日志句柄与上下文；
-//!   持久事实全部以 Journal 为准，内存中的工作流状态由启动重放从日志重建。
+//! - **职责**：串行接收外部输入与定时器到期通知，统一分配 `seq`、写入 Journal 并刷盘，再驱动
+//!   `Workflow::on_event`，最后将产生的命令持久化并派发给 `ActivityExecutor`、定时器或上层回调。
+//! - **保存的状态**：循环任务独占持有该 run 的 `Workflow` 实例、`run_id`、日志句柄、定时器调度器
+//!   与上下文；持久事实全部以 Journal 为准，内存中的工作流状态与未触发定时器由启动重放从日志重建。
 //!   `LoopMsg` 队列只存在于内存，进程崩溃后未处理的消息丢失。
 //! - **依赖方向**：依赖 `schema` 的事件与命令类型以及 `journal`、`replay`、`blob`、`activity`；
 //!   对外只暴露 `RunHandle` 与启动函数，外部副作用通过 `sink` 回调和执行器派发，
 //!   本模块不反向依赖上层调用方。
 //! - **顺序不变量**：同一 run 的 `seq` 只由本循环任务分配，事件按 `seq` 严格递增追加；
 //!   任何 `ScheduleActivity` 命令在其 `ActivityScheduled` 事件刷盘成功前绝不派发给执行器；
+//!   任何定时器都在其 `TimerSet` 事件刷盘成功后才武装，到期后以新的 `TimerFired` 输入事件推进状态机；
 //!   大结果或参数先写入 blob store 并刷盘，再写入引用它的事件。
-//! - **并发假设**：所有 Journal 写入、`Workflow::on_event` 调用与 `sink` 调用都在单个循环任务内
-//!   串行执行；调用方必须保证同一 run 同一时刻只有一个事件循环。
+//! - **并发假设**：所有 Journal 写入、`Workflow::on_event` 调用、定时器调度与 `sink` 调用都在单个循环
+//!   任务内串行执行；调用方必须保证同一 run 同一时刻只有一个事件循环。定时器等待任务只投递到期消息，
+//!   不直接修改状态机，旧任务的过期消息通过 generation 过滤。
 //! - **失败与恢复语义**：启动阶段（读取日志、解析 blob、确定性重放）失败直接返回错误且不修改日志；
-//!   恢复时先补写日志末尾未落盘的 `pending_commands`，再派发已调度未完成的 `pending_activities`；
-//!   若发现代码漂移（`NonDeterministic`），直接返回错误并保留原日志；`NonIdempotentWrite`
-//!   的未完成步骤恢复时通过 `ActivitySuspended` 通知上层并保持挂起，不写日志，重启后再次挂起。
+//!   恢复时先补写日志末尾未落盘的 `pending_commands`（其中 `SetTimer` 会武装定时器），再按剩余延迟
+//!   重新武装 `pending_timers`（已被补写命令覆盖的同 id 定时器不重复武装），最后派发已调度未完成的
+//!   `pending_activities`；若发现代码漂移（`NonDeterministic`），直接返回错误并保留原日志；
+//!   `NonIdempotentWrite` 的未完成步骤恢复时通过 `ActivitySuspended` 通知上层并保持挂起，不写日志，
+//!   重启后再次挂起。
 
+mod timer;
 mod types;
 
 pub use types::{EngineCommand, RunError, RunInput};
@@ -26,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use schema::{
     BlobRef, Command, Digest, EventEnvelope, EventId, EventKind, IdempotencyKey, RunId, StepId,
-    Workflow,
+    TimerId, Workflow,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -36,15 +41,18 @@ use crate::activity::{ActivityContext, ActivityExecutor, ExecuteError, StoredPay
 use crate::blob::BlobStore;
 use crate::journal::Journal;
 use crate::replay::{PendingActivity, replay};
+use timer::TimerScheduler;
 
 /// 事件循环队列的消息形态。
 ///
-/// `Input` 对应需要持久的输入：循环在事件及其派生命令全部刷盘并向 `sink`/执行器派发后，
+/// `Input` 对应需要持久的输入：循环在事件及其派生命令全部刷盘并向 `sink`/执行器/定时器派发后，
 /// 通过 `ack` 返回处理结果；`Notify` 对应循环内部活动任务的单向通知，不写 Journal、
-/// 不等待确认，直接转交 `sink`。两种消息共用同一个 FIFO 队列，保证通知不会越过更早的输入。
+/// 不等待确认，直接转交 `sink`；`TimerDue` 对应定时器等待任务的到期通知，只在 generation 与当前
+/// 登记一致时才作为 `RunInput::TimerFired` 处理。所有消息共用同一个 FIFO 队列，保证事件顺序。
 ///
-/// 崩溃语义：队列内容只在内存中；进程崩溃时未处理的 `Input` 与 `Notify` 一并丢失，
-/// 已落盘事件由启动重放恢复，未完成活动由 `pending_activities` 重新派发。
+/// 崩溃语义：队列内容只在内存中；进程崩溃时未处理的 `Input`、`Notify` 与 `TimerDue` 一并丢失，
+/// 已落盘事件由启动重放恢复，未完成活动由 `pending_activities` 重新派发，
+/// 未触发的定时器由 `pending_timers` 重新武装。
 enum LoopMsg {
     /// 需要落盘并等待确认的输入。
     Input {
@@ -53,6 +61,8 @@ enum LoopMsg {
     },
     /// 无需落盘的单向通知；当前仅用于执行器返回 `ExecuteError::Suspended` 时告知上层。
     Notify(EngineCommand),
+    /// 定时器到期通知；`generation` 用于过滤被重新登记或注销后遗留的旧任务消息。
+    TimerDue { timer_id: TimerId, generation: u64 },
 }
 
 /// 事件循环句柄，可克隆并在多个生产者之间共享；所有输入仍由单个循环任务串行处理。
@@ -87,23 +97,26 @@ impl RunHandle {
     }
 }
 
-/// 启动不带自动执行器的事件循环；`ScheduleActivity` 仅通过回调派发，由调用方手动回传结果。
+/// 启动不带自动执行器的事件循环；`ScheduleActivity` 仅通过回调派发，由调用方手动回传结果，
+/// 定时器则由循环内置调度器在到期后自动提交 `RunInput::TimerFired`。
 ///
 /// 输入约束：`journal` 非空且其中事件属于同一个 run；空日志返回 `RunError::Closed`。
 /// 调用方必须保证同一 run 同一时刻只有一个循环写该日志。`clock` 用于给新写入的事件生成
-/// `ts_ms`，循环本身不读取墙钟。
+/// `ts_ms` 并计算定时器的剩余等待时长，循环本身不读取墙钟。
 /// `sink` 在循环任务内同步、串行调用，且每次调用都发生在对应命令事件刷盘成功之后
-/// （恢复期已落盘的 `ActivityScheduled` 直接派发）；实现不得阻塞等待本循环的
-/// `RunHandle::send` 返回，否则循环无法继续处理后续消息。
+/// （恢复期已落盘的 `ActivityScheduled` 直接派发，`TimerSet` 同时通知 `sink` 并由循环武装定时器）；
+/// 实现不得阻塞等待本循环的 `RunHandle::send` 返回，否则循环无法继续处理后续消息。
 ///
 /// 返回值：`RunHandle` 用于提交输入；`JoinHandle` 在写入终止事件（`RunCompleted` /
-/// `RunFailed`）后以 `Ok(())` 结束，恢复期补写命令或派发活动失败时以 `Err(RunError)` 结束。
-/// 处理单个输入时的错误经 `RunHandle::send` 返回，不会让循环任务退出。
+/// `RunFailed`）后以 `Ok(())` 结束，恢复期补写命令、派发活动或处理定时器到期事件失败时以
+/// `Err(RunError)` 结束。经 `RunHandle::send` 提交的单个输入出错时错误原样返回，不会让循环任务退出。
 /// 外部句柄全部释放后循环不会自行结束，因为任务内的 `LoopContext` 仍持有队列发送端。
 ///
 /// 启动阶段（读取日志、解析 blob、确定性重放）同步完成；任何失败直接返回 `Err`，不启动后台任务、
-/// 不修改日志。启动后按“先补写 `pending_commands`、再派发 `pending_activities`”的顺序恢复，
-/// 每条命令事件都先 append 刷盘再调用 `sink`；在任意位置崩溃，重启后都从日志中已刷盘的前缀重新推导。
+/// 不修改日志。启动后先补写 `pending_commands`（其中 `SetTimer` 会武装定时器），再按剩余延迟重新
+/// 武装 `pending_timers`（已过期的立即触发，已被补写命令覆盖的同 id 定时器不重复武装），最后派发
+/// `pending_activities`；每条命令事件都先 append 刷盘再调用 `sink`/派发，在任意位置崩溃，
+/// 重启后都从日志中已刷盘的前缀重新推导。
 pub async fn spawn_run_loop<W, C, F>(
     journal: Journal,
     workflow: W,
@@ -191,31 +204,68 @@ where
     };
 
     let mut pending_commands = outcome.pending_commands;
+    let pending_timers = outcome.pending_timers;
     let pending_activities = outcome.pending_activities;
 
     let task = tokio::spawn(async move {
+        let mut timers = TimerScheduler::new();
         // 恢复期先补写重放末尾已产生但未落盘的命令（CP1）：每条命令先刷盘再派发；
-        // 若产生终止命令，本循环处理完该命令后直接退出。
+        // 若产生终止命令，本循环处理完该命令后直接退出。`SetTimer` 在补写时同步武装定时器。
         for cmd in pending_commands.drain(..) {
-            if persist_and_dispatch(&ctx, clock(), cmd, &mut sink)? {
+            if persist_and_dispatch(&ctx, &mut timers, &clock, cmd, &mut sink)? {
                 return Ok(());
             }
         }
-        // 再处理已落盘调度但未完成的活动（CP4）：有执行器时按幂等能力自动重发或挂起，
+        // 再武装日志中已设定但未触发的定时器：已过期的立即投递到期消息，未到期的按剩余延迟等待。
+        // 若同一 timer_id 刚被 pending_commands 中的 SetTimer 覆盖，则跳过旧日志状态，避免回滚新截止时间。
+        let now_ms = clock();
+        for timer in pending_timers {
+            if !timers.is_armed(timer.timer_id) {
+                timers.arm(timer.timer_id, timer.fire_at_ms, now_ms, &ctx.handle.tx);
+            }
+        }
+        // 最后处理已落盘调度但未完成的活动（CP4）：有执行器时按幂等能力自动重发或挂起，
         // 无执行器时交给 sink 由调用方决定如何处理。
         for pending in pending_activities {
             dispatch_pending(&ctx, pending, &mut sink)?;
         }
 
-        // 单写者主循环：所有输入、通知、Journal 写入与 sink 调用都在此任务内串行发生，
+        // 单写者主循环：所有输入、通知、定时器到期、Journal 写入与 sink 调用都在此任务内串行发生，
         // 因此无需对 Workflow 状态另加锁。
         while let Some(msg) = rx.recv().await {
             match msg {
                 // 执行器挂起通知无需落盘，直接交给上层；进程崩溃时通知丢失，
                 // 重启后由恢复路径对同一未完成步骤再次挂起。
                 LoopMsg::Notify(cmd) => sink(cmd),
+                LoopMsg::TimerDue {
+                    timer_id,
+                    generation,
+                } => {
+                    // 旧等待任务的过期消息（定时器已被重新登记或注销）直接忽略。
+                    if timers.take_due(timer_id, generation) {
+                        let result = process_input(
+                            &ctx,
+                            &mut workflow,
+                            &clock,
+                            &mut timers,
+                            RunInput::TimerFired { timer_id },
+                            &mut sink,
+                        );
+                        match result {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            // 内部到期消息没有 `ack` 通道，处理失败时终止循环并让 JoinHandle 报告错误。
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
                 LoopMsg::Input { input, ack } => {
-                    let result = process_input(&ctx, &mut workflow, &clock, input, &mut sink);
+                    // 外部显式送入 TimerFired 时注销同 id 已武装的内部定时器，避免再次触发。
+                    if let RunInput::TimerFired { timer_id } = &input {
+                        timers.retire(*timer_id);
+                    }
+                    let result =
+                        process_input(&ctx, &mut workflow, &clock, &mut timers, input, &mut sink);
                     let finished = matches!(result, Ok(true));
                     // 先回执再退出，避免调用方在终止事件落盘后仍等待已退出的循环任务。
                     let _ = ack.send(result.map(|_| ()));
@@ -293,13 +343,15 @@ where
 /// 对应同一 `run_id`、`seq` 与事件类型，blob 引用替换为内联字节（`event_id` 重新生成）。
 ///
 /// 失败语义：任意步骤返回错误时不回滚已追加的事件；输入事件若已刷盘，重启重放会再次消费它，
-/// 若失败来自状态机本身，重放会重现同一错误。错误经 `RunHandle::send` 返回，循环任务本身继续运行。
+/// 若失败来自状态机本身，重放会重现同一错误。经 `RunHandle::send` 提交的输入出错时错误原样返回，
+/// 循环任务本身继续运行；内部定时器到期触发时出错会终止循环任务。
 /// 崩溃语义：blob 在事件 append 前写入，append 前崩溃只留下孤儿 blob；追加后的任意崩溃由
 /// 已刷盘的输入事件与命令事件恢复，未及落盘的命令在下次重放时进入 `pending_commands`。
 fn process_input<W: Workflow, C, F: FnMut(EngineCommand)>(
     ctx: &LoopContext<C>,
     workflow: &mut W,
     clock: &C,
+    timers: &mut TimerScheduler,
     input: RunInput,
     sink: &mut F,
 ) -> Result<bool, RunError>
@@ -431,7 +483,7 @@ where
     // 命令按状态机返回顺序逐条落盘并派发；中途崩溃时，已落盘的命令在重放时与历史匹配，
     // 未落盘的剩余命令进入 `pending_commands` 由下次启动补写。
     for cmd in commands {
-        if persist_and_dispatch(ctx, clock(), cmd, sink)? {
+        if persist_and_dispatch(ctx, timers, clock, cmd, sink)? {
             return Ok(true);
         }
     }
@@ -444,14 +496,17 @@ where
 ///
 /// 顺序约束：`ScheduleActivity` 的大参数先写入 blob store 并刷盘，然后 append 事件并刷盘，
 /// 最后才调用 `sink` 与派生执行任务；`SetTimer`、`CompleteRun`、`FailRun` 通过
-/// `command_to_simple_event` 构造事件。
+/// `command_to_simple_event` 构造事件。`SetTimer` 在事件刷盘并通知 `sink` 后武装定时器，
+/// 剩余等待时长按武装时刻的 `clock` 计算，避免把刷盘耗时计入等待时间；同一 `timer_id`
+/// 重复设定会取消旧的等待任务。
 /// 崩溃语义：append 成功前崩溃时命令未留下任何日志，重启重放由状态机重新产生该命令；
 /// append 成功后、`sink`/执行器派发前崩溃时：`ActivityScheduled` 已持久化，重启后作为
-/// `pending_activities` 重新派发（非幂等写挂起）；`SetTimer` 与终止事件不会在重启后再次派发；
-/// `CompleteRun`/`FailRun` 的终止事件在循环退出前已刷盘。
+/// `pending_activities` 重新派发（非幂等写挂起）；`SetTimer` 已持久化，重启后由
+/// `pending_timers` 重新武装；`CompleteRun`/`FailRun` 的终止事件在循环退出前已刷盘。
 fn persist_and_dispatch<C, F: FnMut(EngineCommand)>(
     ctx: &LoopContext<C>,
-    ts_ms: u64,
+    timers: &mut TimerScheduler,
+    clock: &C,
     cmd: Command,
     sink: &mut F,
 ) -> Result<bool, RunError>
@@ -461,6 +516,7 @@ where
     let run_id = ctx.run_id;
     let journal = &ctx.journal;
     let blobs = ctx.blobs.as_ref();
+    let ts_ms = clock();
     // 命令事件的 seq 由单写者循环独占分配，构造失败（如大参数 blob 写入失败）不会推进序号。
     let seq = lock_journal(journal)?.next_seq(run_id);
     let (event, engine_cmd, terminal) = match cmd {
@@ -511,9 +567,16 @@ where
     guard.append(&event)?;
     drop(guard);
 
-    // 关键顺序：`append` 内部已同步刷盘；刷盘成功后才调用 `sink` 和派生执行任务，
-    // 保证外部副作用一定有已落盘的意图日志可查。
+    // 关键顺序：`append` 内部已同步刷盘；刷盘成功后才调用 `sink`、武装定时器并派生执行任务，
+    // 保证外部副作用与定时等待一定有已落盘的意图事件可查。
     sink(engine_cmd.clone());
+    if let EngineCommand::SetTimer {
+        timer_id,
+        fire_at_ms,
+    } = &engine_cmd
+    {
+        timers.arm(*timer_id, *fire_at_ms, clock(), &ctx.handle.tx);
+    }
     if let Some(exec) = &ctx.executor {
         spawn_activity_task(exec.clone(), ctx.handle.clone(), run_id, engine_cmd);
     }
@@ -683,7 +746,7 @@ fn engine_cmd_attempt(cmd: &EngineCommand) -> u32 {
 
 /// 把非 `ScheduleActivity` 命令转换为对应命令事件与 `EngineCommand`，并返回是否为终止命令。
 ///
-/// - `SetTimer` 写入 `TimerSet`，非终止；
+/// - `SetTimer` 写入 `TimerSet`，非终止；等待任务由 `persist_and_dispatch` 在刷盘后武装；
 /// - `CompleteRun` 写入只含 `result_digest` 的 `RunCompleted`，`EngineCommand::CompleteRun`
 ///   携带完整结果字节交给 `sink`，终止；
 /// - `FailRun` 写入 `RunFailed` 并携带 `error_class`，终止。

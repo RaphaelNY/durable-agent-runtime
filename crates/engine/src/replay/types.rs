@@ -136,6 +136,15 @@ pub struct PendingActivity {
     pub attempt: u32,
 }
 
+/// 已设定但尚未触发的定时器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingTimer {
+    /// 定时器标识符。
+    pub timer_id: TimerId,
+    /// 计划触发的 Unix 时间戳（毫秒）；恢复时已过期则应立即触发。
+    pub fire_at_ms: u64,
+}
+
 /// 重放结果。
 #[derive(Debug)]
 pub struct ReplayOutcome<W: Workflow> {
@@ -147,6 +156,8 @@ pub struct ReplayOutcome<W: Workflow> {
     pub pending_commands: Vec<Command>,
     /// 已落盘调度但未完成的活动，恢复后需要以原幂等键重新派发。
     pub pending_activities: Vec<PendingActivity>,
+    /// 已设定但未触发的定时器，恢复后需要重新武装或立即触发。
+    pub pending_timers: Vec<PendingTimer>,
 }
 
 /// 重放错误。

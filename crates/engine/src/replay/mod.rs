@@ -2,17 +2,20 @@
 //!
 //! - **职责**：按 `seq` 顺序驱动 `Workflow::on_event`，将工作流产出的命令与日志中的历史命令事件逐一比对。
 //! - **崩溃恢复**：重放结束时，`pending_activities` 保存已落盘调度但未完成的步骤（对应 CP4/CP5），
+//!   `pending_timers` 保存已设定但未触发的定时器（恢复后由 runtime 立即触发或重新武装），
 //!   `pending_commands` 保存已产生但未及落盘的命令（对应 CP1），由上层单写者循环分别重发或补写。
 //! - **非确定性处理**：命令参数、顺序或数量与历史不一致时返回 `ReplayError::NonDeterministic`，
 //!   不修改日志，也不写入 `RunFailed`。
 
 mod types;
 
-pub use types::{CommandSignature, PendingActivity, ReplayError, ReplayOutcome};
+pub use types::{CommandSignature, PendingActivity, PendingTimer, ReplayError, ReplayOutcome};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use schema::{Command, Digest, EventEnvelope, EventKind, IdempotencyKey, RunId, StepId, Workflow};
+use schema::{
+    Command, Digest, EventEnvelope, EventKind, IdempotencyKey, RunId, StepId, TimerId, Workflow,
+};
 
 const SUPPORTED_SCHEMA_VERSION: u16 = 1;
 
@@ -26,6 +29,7 @@ pub fn replay<W: Workflow>(
 ) -> Result<ReplayOutcome<W>, ReplayError> {
     let mut matched_command_seqs = BTreeSet::new();
     let mut pending_activities: BTreeMap<StepId, PendingActivity> = BTreeMap::new();
+    let mut pending_timers: BTreeMap<TimerId, PendingTimer> = BTreeMap::new();
     let mut pending_commands = Vec::new();
     let mut last_seq = 0;
 
@@ -74,9 +78,24 @@ pub fn replay<W: Workflow>(
                     return Err(unexpected_history_command(event));
                 }
             }
-            EventKind::TimerSet { .. }
-            | EventKind::RunCompleted { .. }
-            | EventKind::RunFailed { .. } => {
+            EventKind::TimerSet {
+                timer_id,
+                fire_at_ms,
+            } => {
+                if matched_command_seqs.remove(&event.seq) {
+                    // 同一 timer_id 重复设定表示重置截止时间，后写入的事件覆盖先前登记。
+                    pending_timers.insert(
+                        *timer_id,
+                        PendingTimer {
+                            timer_id: *timer_id,
+                            fire_at_ms: *fire_at_ms,
+                        },
+                    );
+                } else {
+                    return Err(unexpected_history_command(event));
+                }
+            }
+            EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } => {
                 if !matched_command_seqs.remove(&event.seq) {
                     return Err(unexpected_history_command(event));
                 }
@@ -98,7 +117,11 @@ pub fn replay<W: Workflow>(
                     pending_activities.remove(step_id);
                 }
             }
-            EventKind::RunStarted { .. } | EventKind::TimerFired { .. } => {}
+            EventKind::TimerFired { timer_id } => {
+                // 触发事件在日志中落盘后，该定时器不再需要恢复；重复或未知 id 的移除为空操作。
+                pending_timers.remove(timer_id);
+            }
+            EventKind::RunStarted { .. } => {}
         }
 
         let commands = workflow.on_event(event)?;
@@ -136,6 +159,7 @@ pub fn replay<W: Workflow>(
         last_seq,
         pending_commands,
         pending_activities: pending_activities.into_values().collect(),
+        pending_timers: pending_timers.into_values().collect(),
     })
 }
 
