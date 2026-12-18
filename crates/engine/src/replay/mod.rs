@@ -14,10 +14,11 @@ pub use types::{CommandSignature, PendingActivity, PendingTimer, ReplayError, Re
 use std::collections::{BTreeMap, BTreeSet};
 
 use schema::{
-    Command, Digest, EventEnvelope, EventKind, IdempotencyKey, RunId, StepId, TimerId, Workflow,
+    CURRENT_SCHEMA_VERSION, Command, Digest, EventEnvelope, EventKind, IdempotencyKey, RunId,
+    StepId, TimerId, Workflow,
 };
 
-const SUPPORTED_SCHEMA_VERSION: u16 = 1;
+const SUPPORTED_SCHEMA_VERSION: u16 = CURRENT_SCHEMA_VERSION;
 
 /// 对单个 run 的有序事件切片执行确定性重放。
 ///
@@ -121,6 +122,7 @@ pub fn replay<W: Workflow>(
                 // 触发事件在日志中落盘后，该定时器不再需要恢复；重复或未知 id 的移除为空操作。
                 pending_timers.remove(timer_id);
             }
+            EventKind::SignalReceived { .. } | EventKind::CancelRequested => {}
             EventKind::RunStarted { .. } => {}
         }
 

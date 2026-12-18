@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::{envelope, run_a, run_b};
 use engine::journal::{Journal, JournalError, MAX_RECORD_BYTES};
-use schema::{Digest, EventEnvelope, EventKind};
+use schema::{CURRENT_SCHEMA_VERSION, Digest, EventEnvelope, EventId, EventKind};
 
 fn encode_line(event: &EventEnvelope) -> Vec<u8> {
     let json = serde_json::to_vec(event).unwrap();
@@ -236,6 +236,68 @@ fn oversized_record_is_rejected_without_writing() {
         JournalError::RecordTooLarge { .. }
     ));
     assert_eq!(read_raw(&path), before);
+}
+
+#[test]
+fn v1_event_is_upgraded_on_read_and_readonly_scan_does_not_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let journal = Journal::create(&path).unwrap();
+    drop(journal);
+
+    let legacy = EventEnvelope {
+        event_id: EventId::new(),
+        run_id: run_a(),
+        seq: 0,
+        ts_ms: 1_700_000_000_000,
+        schema_version: 1,
+        kind: EventKind::RunStarted {
+            workflow: "legacy".to_string(),
+            input_digest: Digest::of_bytes(b"legacy-input"),
+            input_inline: None,
+            input_ref: None,
+        },
+    };
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&encode_line(&legacy)).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let journal = Journal::open(&path).unwrap();
+    let events = journal.read_events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].schema_version, CURRENT_SCHEMA_VERSION);
+    match &events[0].kind {
+        EventKind::RunStarted {
+            workflow,
+            input_inline,
+            input_ref,
+            ..
+        } => {
+            assert_eq!(workflow, "legacy");
+            assert!(input_inline.is_none());
+            assert!(input_ref.is_none());
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
+    assert_eq!(journal.next_seq(run_a()), 1);
+    drop(journal);
+
+    let torn = encode_line(&envelope(run_a(), 1));
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&torn[..torn.len() / 2]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let torn_len = fs::metadata(&path).unwrap().len();
+
+    let readonly = Journal::read_events_readonly(&path).unwrap();
+    assert_eq!(readonly.len(), 1);
+    assert_eq!(readonly[0].schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(fs::metadata(&path).unwrap().len(), torn_len);
+
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap().len(), 1);
+    assert!(fs::metadata(&path).unwrap().len() < torn_len);
 }
 
 // `--nocapture` 下测试框架会先输出 "running 1 test"，因此逐行扫描直到子进程报告就绪，并设超时防止卡死。

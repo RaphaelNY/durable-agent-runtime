@@ -12,6 +12,7 @@ test-hooks = []
 [dependencies]
 blake3.workspace = true
 crc32fast.workspace = true
+execution.workspace = true
 libc.workspace = true
 schema.workspace = true
 serde.workspace = true

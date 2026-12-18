@@ -1,10 +1,12 @@
 //! 全局单写者追加日志（Journal）。
 //!
-//! - **职责**：写入序号校验、崩溃恢复扫描与追加游标管理；分帧与 CRC 见 `codec`，刷盘见 `fsync`。
+//! - **职责**：写入序号校验、崩溃恢复扫描、追加游标管理、旧版本事件升级与只读前缀扫描；
+//!   分帧与 CRC 见 `codec`，刷盘见 `fsync`。
 //! - **状态**：内存只缓存追加游标 `position` 和各 run 的下一序号 `next_seqs`；磁盘文件是唯一事实来源。
 //!   语义记忆向量索引（HNSW）只是本日志的异步派生视图，允许落后，不影响日志写入。
 //! - **恢复语义**：扫描到第一条无效记录时，若其后不存在有效记录，则截断撕裂尾部并刷盘；
 //!   若其后仍存在有效记录，则返回 `Corruption` 并保留原文件，避免误删后续有效事件。
+//!   读取时把 v1 事件升级为当前版本；`read_events_readonly` 只返回已验证前缀，不修改文件。
 
 mod codec;
 mod types;
@@ -19,11 +21,9 @@ use std::path::Path;
 use codec::{
     FORMAT_VERSION, Header, MAGIC, decode_record, encode_record, has_valid_record_after, read_line,
 };
-use schema::{EventEnvelope, RunId};
+use schema::{CURRENT_SCHEMA_VERSION, EventEnvelope, RunId, SchemaError, upgrade_event};
 
 use crate::fsync::{sync_file, sync_parent_dir};
-
-const SCHEMA_VERSION: u16 = 1;
 
 /// 单写者追加日志句柄。
 ///
@@ -78,23 +78,7 @@ impl Journal {
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         let mut reader = BufReader::new(file.try_clone()?);
 
-        let header_line = read_line(&mut reader)
-            .ok_or_else(|| JournalError::InvalidHeader("journal is empty".to_string()))?;
-        let header_line = header_line.map_err(|e| JournalError::InvalidHeader(e.to_string()))?;
-        let header_bytes =
-            decode_record(&header_line).map_err(|e| JournalError::InvalidHeader(e.to_string()))?;
-        let header: Header = serde_json::from_slice(&header_bytes)
-            .map_err(|e| JournalError::InvalidHeader(e.to_string()))?;
-        if header.record_type != "header" || header.magic != MAGIC {
-            return Err(JournalError::InvalidHeader(
-                "unexpected magic or record_type".to_string(),
-            ));
-        }
-        if header.format_version != FORMAT_VERSION {
-            return Err(JournalError::UnsupportedFormatVersion(
-                header.format_version,
-            ));
-        }
+        read_header(&mut reader)?;
 
         let mut position = JournalPosition {
             segment_id: 0,
@@ -111,7 +95,9 @@ impl Journal {
                 });
 
             match parsed {
-                Ok(event) => {
+                Ok(raw_event) => {
+                    let event =
+                        upgrade_event(raw_event).map_err(|e| map_upgrade_error(e, line_offset))?;
                     // 恢复时序号缺口同样视为损坏，防止状态机带着不连续历史推进。
                     validate_event(&event, &next_seqs).map_err(|e| match e {
                         JournalError::SeqMismatch { .. } => JournalError::Corruption {
@@ -193,11 +179,70 @@ impl Journal {
                 offset: cursor.position(),
                 reason,
             })?;
-            let event = serde_json::from_slice(&bytes).map_err(|e| JournalError::Corruption {
-                offset: cursor.position(),
-                reason: e.to_string(),
-            })?;
+            let raw_event =
+                serde_json::from_slice(&bytes).map_err(|e| JournalError::Corruption {
+                    offset: cursor.position(),
+                    reason: e.to_string(),
+                })?;
+            let event =
+                upgrade_event(raw_event).map_err(|e| map_upgrade_error(e, cursor.position()))?;
             events.push(event);
+        }
+        Ok(events)
+    }
+
+    /// 只读扫描当前已验证前缀并升级旧版本事件，不截断文件、不修改追加游标。
+    ///
+    /// 先按打开时的文件长度截取快照，避免写者继续追加时把尾部半条误判为中间损坏；
+    /// 供查询在写者运行期间读取日志快照：尾部半条或校验失败记录被忽略并停止扫描，
+    /// 若无效记录后仍存在有效记录则返回 `Corruption`。与 [`Journal::open`] 不同，本函数不修复文件，
+    /// 写者仍负责尾部截断与刷盘。
+    pub fn read_events_readonly(
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<EventEnvelope>, JournalError> {
+        let file = File::open(path.as_ref())?;
+        let snapshot_len = file.metadata()?.len();
+        let mut bytes = Vec::with_capacity(snapshot_len as usize);
+        file.take(snapshot_len).read_to_end(&mut bytes)?;
+        let mut cursor = io::Cursor::new(bytes);
+        read_header(&mut cursor)?;
+
+        let mut events = Vec::new();
+        let mut next_seqs: HashMap<RunId, u64> = HashMap::new();
+        loop {
+            let line_offset = cursor.position();
+            let Some(line_result) = read_line(&mut cursor) else {
+                break;
+            };
+            let parsed = line_result
+                .and_then(|line| decode_record(&line).map_err(io::Error::other))
+                .and_then(|bytes| {
+                    serde_json::from_slice::<EventEnvelope>(&bytes).map_err(io::Error::other)
+                });
+            match parsed {
+                Ok(raw_event) => {
+                    let event =
+                        upgrade_event(raw_event).map_err(|e| map_upgrade_error(e, line_offset))?;
+                    validate_event(&event, &next_seqs).map_err(|e| match e {
+                        JournalError::SeqMismatch { .. } => JournalError::Corruption {
+                            offset: line_offset,
+                            reason: e.to_string(),
+                        },
+                        other => other,
+                    })?;
+                    *next_seqs.entry(event.run_id).or_insert(0) = event.seq + 1;
+                    events.push(event);
+                }
+                Err(err) => {
+                    if has_valid_record_after(&mut cursor)? {
+                        return Err(JournalError::Corruption {
+                            offset: line_offset,
+                            reason: err.to_string(),
+                        });
+                    }
+                    break;
+                }
+            }
         }
         Ok(events)
     }
@@ -213,11 +258,44 @@ impl Journal {
     }
 }
 
+fn read_header<R: io::BufRead>(reader: &mut R) -> Result<(), JournalError> {
+    let header_line = read_line(reader)
+        .ok_or_else(|| JournalError::InvalidHeader("journal is empty".to_string()))?;
+    let header_line = header_line.map_err(|e| JournalError::InvalidHeader(e.to_string()))?;
+    let header_bytes =
+        decode_record(&header_line).map_err(|e| JournalError::InvalidHeader(e.to_string()))?;
+    let header: Header = serde_json::from_slice(&header_bytes)
+        .map_err(|e| JournalError::InvalidHeader(e.to_string()))?;
+    if header.record_type != "header" || header.magic != MAGIC {
+        return Err(JournalError::InvalidHeader(
+            "unexpected magic or record_type".to_string(),
+        ));
+    }
+    if header.format_version != FORMAT_VERSION {
+        return Err(JournalError::UnsupportedFormatVersion(
+            header.format_version,
+        ));
+    }
+    Ok(())
+}
+
+fn map_upgrade_error(err: SchemaError, offset: u64) -> JournalError {
+    match err {
+        SchemaError::UnsupportedSchemaVersion(version) => {
+            JournalError::UnsupportedSchemaVersion(version)
+        }
+        other => JournalError::Corruption {
+            offset,
+            reason: other.to_string(),
+        },
+    }
+}
+
 fn validate_event(
     event: &EventEnvelope,
     next_seqs: &HashMap<RunId, u64>,
 ) -> Result<(), JournalError> {
-    if event.schema_version != SCHEMA_VERSION {
+    if event.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(JournalError::UnsupportedSchemaVersion(event.schema_version));
     }
     let expected = next_seqs.get(&event.run_id).copied().unwrap_or(0);

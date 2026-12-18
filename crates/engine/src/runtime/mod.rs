@@ -1,7 +1,8 @@
 //! 每个 run 的单写者事件循环（对应 `ARCHITECTURE.md` 的 Scheduler）。
 //!
-//! - **职责**：串行接收外部输入与定时器到期通知，统一分配 `seq`、写入 Journal 并刷盘，再驱动
-//!   `Workflow::on_event`，最后将产生的命令持久化并派发给 `ActivityExecutor`、定时器或上层回调。
+//! - **职责**：串行接收外部输入（活动结果、定时器到期、外部信号、取消请求），统一分配 `seq`、
+//!   写入 Journal 并刷盘，再驱动 `Workflow::on_event`，最后将产生的命令持久化并派发给
+//!   `ActivityExecutor`、定时器或上层回调。
 //! - **保存的状态**：循环任务独占持有该 run 的 `Workflow` 实例、`run_id`、日志句柄、定时器调度器
 //!   与上下文；持久事实全部以 Journal 为准，内存中的工作流状态与未触发定时器由启动重放从日志重建。
 //!   `LoopMsg` 队列只存在于内存，进程崩溃后未处理的消息丢失。
@@ -11,7 +12,8 @@
 //! - **顺序不变量**：同一 run 的 `seq` 只由本循环任务分配，事件按 `seq` 严格递增追加；
 //!   任何 `ScheduleActivity` 命令在其 `ActivityScheduled` 事件刷盘成功前绝不派发给执行器；
 //!   任何定时器都在其 `TimerSet` 事件刷盘成功后才武装，到期后以新的 `TimerFired` 输入事件推进状态机；
-//!   大结果或参数先写入 blob store 并刷盘，再写入引用它的事件。
+//!   `CancelRequested` 只追加事件并交给状态机，不直接终止循环，取消后到达的活动结果仍会写入日志；
+//!   大结果、参数、启动输入或信号载荷都先写入 blob store 并刷盘，再写入引用它的事件。
 //! - **并发假设**：所有 Journal 写入、`Workflow::on_event` 调用、定时器调度与 `sink` 调用都在单个循环
 //!   任务内串行执行；调用方必须保证同一 run 同一时刻只有一个事件循环。定时器等待任务只投递到期消息，
 //!   不直接修改状态机，旧任务的过期消息通过 generation 过滤。
@@ -30,8 +32,8 @@ pub use types::{EngineCommand, RunError, RunInput};
 use std::sync::{Arc, Mutex};
 
 use schema::{
-    BlobRef, Command, Digest, EventEnvelope, EventId, EventKind, IdempotencyKey, RunId, StepId,
-    TimerId, Workflow,
+    BlobRef, CURRENT_SCHEMA_VERSION, Command, Digest, EventEnvelope, EventId, EventKind,
+    IdempotencyKey, RunId, StepId, TimerId, Workflow,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -475,6 +477,47 @@ where
             let event = make_event(run_id, seq, clock(), EventKind::TimerFired { timer_id });
             (event.clone(), event)
         }
+        RunInput::Signal { name, payload } => {
+            let (payload_inline, payload_ref) = store_payload(blobs, &payload)?;
+            let payload_digest = Digest::of_bytes(&payload);
+            let persisted = make_event(
+                run_id,
+                seq,
+                clock(),
+                EventKind::SignalReceived {
+                    name: name.clone(),
+                    payload_digest,
+                    payload_inline: payload_inline.clone(),
+                    payload_ref: payload_ref.clone(),
+                },
+            );
+            // 日志事件只保留 blob 引用；交给状态机的内存副本替换为内联字节，保持 on_event 不访问存储。
+            let resolved = match (&persisted.kind, &payload) {
+                (
+                    EventKind::SignalReceived {
+                        payload_inline: None,
+                        ..
+                    },
+                    _,
+                ) => make_event(
+                    run_id,
+                    seq,
+                    clock(),
+                    EventKind::SignalReceived {
+                        name,
+                        payload_digest,
+                        payload_inline: Some(payload),
+                        payload_ref: None,
+                    },
+                ),
+                _ => persisted.clone(),
+            };
+            (persisted, resolved)
+        }
+        RunInput::Cancel => {
+            let event = make_event(run_id, seq, clock(), EventKind::CancelRequested);
+            (event.clone(), event)
+        }
     };
 
     // 输入事件先落盘刷盘，再交给状态机更新内存状态：崩溃在两者之间时，重放会重新消费该事件。
@@ -629,31 +672,74 @@ fn store_payload(
     }
 }
 
-/// 在重放前把日志事件中的大结果 blob 引用解析为内联字节（仅修改内存中的事件副本）。
+/// 在重放前把日志事件中的大载荷 blob 引用解析为内联字节（仅修改内存中的事件副本）。
 ///
-/// 只处理 `ActivityCompleted` 的 `result_ref`：`BlobStore::get` 校验字节数与引用摘要后，
-/// 再比对事件中的 `result_digest`；任何不一致返回 `RunError::Blob`，启动随之中止，磁盘上的
-/// 日志保持不变。`ActivityScheduled` 的 `params_ref` 保留引用，由执行器或上层在派发时读取。
+/// 处理 `RunStarted` 的 `input_ref`、`ActivityCompleted` 的 `result_ref`、`SignalReceived` 的
+/// `payload_ref`：`BlobStore::get` 校验字节数与引用摘要后，再比对事件中的摘要字段；任何不一致
+/// 返回 `RunError::Blob`，启动随之中止，磁盘上的日志保持不变。`ActivityScheduled` 的
+/// `params_ref` 保留引用，由执行器或上层在派发时读取。
 /// 崩溃语义：本函数只读，不产生新的持久状态，重复调用结果一致。
-fn resolve_event_blobs(events: &mut [EventEnvelope], blobs: &BlobStore) -> Result<(), RunError> {
+pub(crate) fn resolve_event_blobs(
+    events: &mut [EventEnvelope],
+    blobs: &BlobStore,
+) -> Result<(), RunError> {
     for event in events {
-        if let EventKind::ActivityCompleted {
-            result_inline,
-            result_ref: Some(blob_ref),
-            result_digest,
-            ..
-        } = &mut event.kind
-        {
-            let bytes = blobs.get(blob_ref)?;
-            if Digest::of_bytes(&bytes) != *result_digest {
-                return Err(RunError::Blob(crate::blob::BlobError::Corrupt {
-                    expected: *result_digest,
-                    expected_size: blob_ref.size,
-                    actual: Digest::of_bytes(&bytes),
-                    actual_size: bytes.len() as u64,
-                }));
+        match &mut event.kind {
+            EventKind::ActivityCompleted {
+                result_inline,
+                result_ref: Some(blob_ref),
+                result_digest,
+                ..
+            } => {
+                let blob_ref = blob_ref.clone();
+                let bytes = blobs.get(&blob_ref)?;
+                if Digest::of_bytes(&bytes) != *result_digest {
+                    return Err(RunError::Blob(crate::blob::BlobError::Corrupt {
+                        expected: *result_digest,
+                        expected_size: blob_ref.size,
+                        actual: Digest::of_bytes(&bytes),
+                        actual_size: bytes.len() as u64,
+                    }));
+                }
+                *result_inline = Some(bytes);
             }
-            *result_inline = Some(bytes);
+            EventKind::RunStarted {
+                input_inline,
+                input_ref: Some(blob_ref),
+                input_digest,
+                ..
+            } => {
+                let blob_ref = blob_ref.clone();
+                let bytes = blobs.get(&blob_ref)?;
+                if Digest::of_bytes(&bytes) != *input_digest {
+                    return Err(RunError::Blob(crate::blob::BlobError::Corrupt {
+                        expected: *input_digest,
+                        expected_size: blob_ref.size,
+                        actual: Digest::of_bytes(&bytes),
+                        actual_size: bytes.len() as u64,
+                    }));
+                }
+                *input_inline = Some(bytes);
+            }
+            EventKind::SignalReceived {
+                payload_inline,
+                payload_ref: Some(blob_ref),
+                payload_digest,
+                ..
+            } => {
+                let blob_ref = blob_ref.clone();
+                let bytes = blobs.get(&blob_ref)?;
+                if Digest::of_bytes(&bytes) != *payload_digest {
+                    return Err(RunError::Blob(crate::blob::BlobError::Corrupt {
+                        expected: *payload_digest,
+                        expected_size: blob_ref.size,
+                        actual: Digest::of_bytes(&bytes),
+                        actual_size: bytes.len() as u64,
+                    }));
+                }
+                *payload_inline = Some(bytes);
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -842,7 +928,7 @@ fn make_event(run_id: RunId, seq: u64, ts_ms: u64, kind: EventKind) -> EventEnve
         run_id,
         seq,
         ts_ms,
-        schema_version: 1,
+        schema_version: CURRENT_SCHEMA_VERSION,
         kind,
     }
 }

@@ -53,6 +53,15 @@ pub enum RunInput {
         /// 到期的定时器标识符。
         timer_id: TimerId,
     },
+    /// 外部信号；载荷超过 8 KiB 时由循环先写入 blob store 再记录 `SignalReceived` 事件。
+    Signal {
+        /// 信号名称，由工作流状态机解释。
+        name: String,
+        /// 原始信号载荷字节。
+        payload: Vec<u8>,
+    },
+    /// 取消请求；追加 `CancelRequested` 事件并交给状态机决定后续命令，不直接终止循环。
+    Cancel,
 }
 
 /// 已持久化并刷盘后，派发给执行器或上层运行时的命令。

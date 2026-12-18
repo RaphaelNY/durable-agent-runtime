@@ -15,9 +15,12 @@
 
 ```
 crates/schema   ← 事件、ID、trait（无业务依赖）
-     ▲     ▲
-     │     │
-crates/engine  crates/memory
+     ▲
+     │
+crates/execution ← Execution API、内存适配器、conformance suite
+     ▲
+     │
+crates/engine   crates/memory
      ▲             ▲
      └──── crates/demo ────┘
 ```
@@ -29,14 +32,22 @@ crates/engine  crates/memory
 - `VectorIndex` trait（upsert / search / snapshot / restore）
 - `Embedder` trait
 
-schema 不依赖 engine 或 memory；两个 crate 只依赖 schema，互不依赖。
+schema 不依赖 engine、execution 或 memory；execution 只依赖 schema，engine 依赖 schema 与 execution。
+
+### execution
+
+- **Execution API**：start / signal / query / cancel / capabilities 端口。
+- **WorkflowCatalog**：按名称创建擦除状态类型的工作流实例。
+- **MemoryRuntime**：进程内测试替身，不提供持久化与定时器。
+- **Conformance suite v0**：同一套行为断言运行在内存适配器与 durable 适配器上。
 
 ### engine
 
-- **Journal**：追加写、记录分帧、校验和、fsync 策略、尾部修复。
+- **Journal**：追加写、记录分帧、校验和、fsync 策略、尾部修复与只读前缀扫描。
 - **Run state machine**：从 journal 重放得到 run 状态；命令与历史必须匹配（防不确定性）。
-- **Scheduler**：按 run 串行推进；activity 进入执行池；定时器到期触发。
+- **Scheduler**：按 run 串行推进；activity 进入执行池；定时器到期触发；signal / cancel 经同一队列提交。
 - **Activity executor**：超时、重试、退避；幂等键透传。
+- **Durable adapter**：实现 Execution API；每个 run 独立 journal，query 通过只读扫描与重放得到状态摘要。
 - **Snapshot / compaction**：run 状态快照 + journal 截断（策略见开放问题）。
 - **Crash recovery**：扫描 journal、截断半条记录、重建状态、恢复 pending activity/timer。
 
