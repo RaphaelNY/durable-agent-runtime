@@ -1,0 +1,54 @@
+name: Crash matrix
+
+on:
+  schedule:
+    # GitHub cron 使用 UTC。18:17 UTC = 次日 02:17 Asia/Shanghai，每天运行 20 点 × 100 次全量矩阵。
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crash-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crash-matrix:
+    name: 20 crash points x 100 runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Run crash matrix and write summary
+        shell: bash
+        run: |
+          mkdir -p crash-report
+          set +e
+          DAR_CRASH_ITERATIONS=100 cargo test -p engine --features test-hooks \
+            --test crash_injection -- --test-threads=1 2>&1 | tee crash-report/crash-injection.log
+          status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "crash_points=20"
+            echo "iterations_per_point=100"
+            echo "expected_child_kills=$((20 * 100))"
+            echo "exit_status=${status}"
+            echo "test_result_lines:"
+            grep -E 'test result:' crash-report/crash-injection.log || true
+          } > crash-report/summary.txt
+          exit "${status}"
+
+      - name: Upload crash report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-matrix-report
+          path: crash-report/
+          if-no-files-found: error
+          retention-days: 14

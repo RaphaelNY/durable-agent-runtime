@@ -58,9 +58,18 @@ DAR_CRASH_ITERATIONS=100 cargo test -p engine --features test-hooks \
 | 19 | `schedule_event_after_append_before_dispatch` | `ActivityScheduled` 刷盘后、`sink` 与执行器派发前 | 日志为 `RunStarted` + `ActivityScheduled` | 恢复从 `pending_activities` 重发，活动以同一幂等键执行一次 |
 | 20 | `completion_event_before_append` | `RunCompleted` 追加前 | 日志为 `RunStarted` + `ActivityScheduled` + `ActivityCompleted` | 重放生成待补写 `CompleteRun`，写入 `RunCompleted` 且活动不重新执行 |
 
+### CI 运行
+
+- PR / push 冒烟子集：`.github/workflows/ci.yml` 的 `cargo test --workspace --all-features` 启用了
+  `test-hooks`，以默认 `DAR_CRASH_ITERATIONS=1` 运行全部 20 个崩溃点。
+- Nightly 全量矩阵：`.github/workflows/crash-matrix.yml` 每天 02:17（Asia/Shanghai，18:17 UTC）
+  以 `DAR_CRASH_ITERATIONS=100` 串行跑完全部 20 点（共 2000 次子进程 `kill -9`），无论成败都通过
+  `crash-matrix-report` artifact 上传完整日志与 `summary.txt`（含崩溃点数、每点次数、退出码与测试统计行）。
+  也可在 Actions 页面通过 `workflow_dispatch` 手动触发。
+
 ## 3. 验收记录
 
-- 日期：2026-12-16
+- 日期：2026-12-30
 - 命令：`DAR_CRASH_ITERATIONS=100 cargo test -p engine --features test-hooks --test crash_injection -- --test-threads=1`
 - 规模：20 个崩溃点 × 100 次 = 2000 次子进程 `kill -9`
-- 结果：20 个崩溃点测试全部通过，不变量违反 0 次；测试耗时 90.29 秒
+- 结果：20 个崩溃点测试全部通过，不变量违反 0 次；测试耗时 81.15 秒

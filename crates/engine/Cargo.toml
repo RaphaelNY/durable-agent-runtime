@@ -23,3 +23,7 @@ ulid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[bench]]
+name = "p1_bench"
+harness = false

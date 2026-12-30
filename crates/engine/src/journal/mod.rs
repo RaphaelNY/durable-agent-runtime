@@ -1,6 +1,7 @@
 //! 全局单写者追加日志（Journal）。
 //!
-//! - **职责**：写入序号校验、崩溃恢复扫描、追加游标管理、旧版本事件升级与只读前缀扫描；
+//! - **职责**：写入序号校验、单条追加（`append`）与整批一次 fsync 追加（`append_batch`）、崩溃恢复扫描、
+//!   追加游标管理、旧版本事件升级与只读前缀扫描；
 //!   分帧与 CRC 见 `codec`，刷盘见 `fsync`。
 //! - **状态**：内存只缓存追加游标 `position` 和各 run 的下一序号 `next_seqs`；磁盘文件是唯一事实来源。
 //!   语义记忆向量索引（HNSW）只是本日志的异步派生视图，允许落后，不影响日志写入。
@@ -11,7 +12,7 @@
 mod codec;
 mod types;
 
-pub use types::{JournalError, JournalPosition, MAX_RECORD_BYTES};
+pub use types::{Durability, GroupCommitConfig, JournalError, JournalPosition, MAX_RECORD_BYTES};
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -34,6 +35,9 @@ pub struct Journal {
     file: File,
     position: JournalPosition,
     next_seqs: HashMap<RunId, u64>,
+    /// 测试构建下累计成功完成的批次 fsync 次数，用于精确断言批量合并效果。
+    #[cfg(test)]
+    batch_fsyncs: usize,
 }
 
 impl Journal {
@@ -66,6 +70,8 @@ impl Journal {
                 offset: line.len() as u64,
             },
             next_seqs: HashMap::new(),
+            #[cfg(test)]
+            batch_fsyncs: 0,
         })
     }
 
@@ -131,6 +137,8 @@ impl Journal {
             file,
             position,
             next_seqs,
+            #[cfg(test)]
+            batch_fsyncs: 0,
         })
     }
 
@@ -139,21 +147,100 @@ impl Journal {
     /// 崩溃语义：`write_all` 中途终止只会在尾部留下缺少换行的半条记录，下次 `open` 截断；
     /// 刷盘成功后终止则记录完整保留。返回错误不代表字节一定未落盘，调用方在恢复前不得复用该序号发起副作用。
     pub fn append(&mut self, event: &EventEnvelope) -> Result<JournalPosition, JournalError> {
-        validate_event(event, &self.next_seqs)?;
-        let line = encode_record(event)?;
-        if line.len() > MAX_RECORD_BYTES {
-            return Err(JournalError::RecordTooLarge {
-                size: line.len(),
-                max: MAX_RECORD_BYTES,
-            });
+        let positions = self.append_batch(std::slice::from_ref(event))?;
+        // `event` 非空切片只产生一条位置记录。
+        Ok(positions[0])
+    }
+
+    /// 把一组事件按给定顺序拼成连续字节块写入，整批只做一次 fsync，全部成功后才推进内存游标。
+    ///
+    /// 输入约束：`events` 内同一 `run_id` 的 `seq` 必须与日志已验证前缀连续递增（批内也连续）；
+    /// 空切片不写盘不刷盘，直接返回空向量。
+    ///
+    /// 返回值：与 `events` 一一对应的记录末尾 `JournalPosition`；整批共享同一次 fsync 的持久性保证，
+    /// 要么整批返回成功（全部已刷盘），要么整批返回错误（不确认任何一条）。
+    ///
+    /// 失败与崩溃语义：所有序号与编码、长度校验都在写盘前完成，校验失败时文件一个字节不变。
+    /// 写入或刷盘中途失败时把文件游标退回批次起点、内存游标保持不变，向整批调用方报错；
+    /// 但磁盘上可能已存在部分甚至全部完整记录，调用方拿到错误后不得假定事件一定未落盘。
+    /// 若在 `write_all` 与 fsync 之间掉电，未刷盘的脏页可能撕裂或丢失，下次 `open` 按 CRC 与连续序号
+    /// 截断到最后一条完整记录；若部分批次记录完整落盘而其后记录撕裂，恢复保留该完整前缀，
+    /// 重放按命令前缀匹配跳过已落盘命令并补写剩余命令。本函数不截断文件、不部分 ack。
+    pub fn append_batch(
+        &mut self,
+        events: &[EventEnvelope],
+    ) -> Result<Vec<JournalPosition>, JournalError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
         }
 
-        self.file.write_all(&line)?;
-        sync_file(&self.file)?;
+        // 先用本地覆盖表暂存批内推进的序号，校验失败时不污染 `self.next_seqs`。
+        let mut batch_next_seqs: HashMap<RunId, u64> = HashMap::new();
+        let mut lines = Vec::with_capacity(events.len());
+        let mut total_len = 0usize;
+        for event in events {
+            let expected = batch_next_seqs
+                .get(&event.run_id)
+                .copied()
+                .unwrap_or_else(|| self.next_seq(event.run_id));
+            if event.schema_version != CURRENT_SCHEMA_VERSION {
+                return Err(JournalError::UnsupportedSchemaVersion(event.schema_version));
+            }
+            if event.seq != expected {
+                return Err(JournalError::SeqMismatch {
+                    run_id: event.run_id,
+                    expected,
+                    actual: event.seq,
+                });
+            }
+            let line = encode_record(event)?;
+            if line.len() > MAX_RECORD_BYTES {
+                return Err(JournalError::RecordTooLarge {
+                    size: line.len(),
+                    max: MAX_RECORD_BYTES,
+                });
+            }
+            total_len += line.len();
+            batch_next_seqs.insert(event.run_id, event.seq + 1);
+            lines.push(line);
+        }
 
-        self.position.offset += line.len() as u64;
-        self.next_seqs.insert(event.run_id, event.seq + 1);
-        Ok(self.position)
+        let mut buffer = Vec::with_capacity(total_len);
+        for line in &lines {
+            buffer.extend_from_slice(line);
+        }
+
+        let start_offset = self.position.offset;
+        if let Err(err) = self
+            .file
+            .write_all(&buffer)
+            .and_then(|()| sync_file(&self.file))
+        {
+            // 把内核文件偏移退回批次起点，保证后续追加从同一已验证位置覆盖写，不留下空洞。
+            // 崩溃点：seek 前崩溃只是文件描述符偏移丢失，重开 `open` 按扫描重建游标并截断尾部。
+            self.file.seek(SeekFrom::Start(start_offset))?;
+            return Err(JournalError::Io(err));
+        }
+
+        // fsync 成功后才一次性提交内存游标与序号映射：此后崩溃重开看到的事件与本次返回完全一致。
+        let mut offset = start_offset;
+        let mut positions = Vec::with_capacity(lines.len());
+        for line in &lines {
+            offset += line.len() as u64;
+            positions.push(JournalPosition {
+                segment_id: self.position.segment_id,
+                offset,
+            });
+        }
+        self.position.offset = offset;
+        #[cfg(test)]
+        {
+            self.batch_fsyncs += 1;
+        }
+        for (run_id, next_seq) in batch_next_seqs {
+            self.next_seqs.insert(run_id, next_seq);
+        }
+        Ok(positions)
     }
 
     /// 读取当前已验证前缀内的全部事件；重复调用结果相同，不改变追加游标。
@@ -256,6 +343,18 @@ impl Journal {
     pub fn position(&self) -> JournalPosition {
         self.position
     }
+
+    /// 测试构建下返回本实例已完成的 `append_batch` 刷盘次数。
+    #[cfg(test)]
+    pub(crate) fn batch_fsyncs(&self) -> usize {
+        self.batch_fsyncs
+    }
+
+    /// 单元测试专用：把日志句柄换成只读句柄，使后续 `write_all` 必然失败且不动已有文件字节。
+    #[cfg(test)]
+    pub(crate) fn make_write_fail_for_test(&mut self, path: &Path) {
+        self.file = File::open(path).expect("open read-only handle for test");
+    }
 }
 
 fn read_header<R: io::BufRead>(reader: &mut R) -> Result<(), JournalError> {
@@ -307,4 +406,53 @@ fn validate_event(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schema::{CURRENT_SCHEMA_VERSION, Digest, EventId, EventKind};
+
+    fn event(seq: u64) -> EventEnvelope {
+        let run_id = RunId::new();
+        EventEnvelope {
+            event_id: EventId::new(),
+            run_id,
+            seq,
+            ts_ms: 1_700_000_000_000,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            kind: EventKind::RunStarted {
+                workflow: "test".to_string(),
+                input_digest: Digest::of_bytes(b"in"),
+                input_inline: Some(b"in".to_vec()),
+                input_ref: None,
+            },
+        }
+    }
+
+    #[test]
+    fn append_batch_write_failure_restores_offset_and_keeps_memory_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let run_id = RunId::new();
+        let mut first = event(0);
+        first.run_id = run_id;
+        let mut second = event(1);
+        second.run_id = run_id;
+
+        let mut journal = Journal::create(&path).unwrap();
+        journal.append(&first).unwrap();
+        let verified_pos = journal.position();
+
+        // 换成只读句柄强制 write_all 失败，验证批次报错后游标与文件偏移回退。
+        let readonly = File::open(&path).unwrap();
+        journal.file = readonly;
+        assert!(journal.append_batch(&[second]).is_err());
+        assert_eq!(journal.position(), verified_pos);
+        assert_eq!(journal.next_seq(run_id), 1);
+
+        drop(journal);
+        let reopened = Journal::open(&path).unwrap();
+        assert_eq!(reopened.read_events().unwrap().len(), 1);
+    }
 }

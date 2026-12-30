@@ -7,6 +7,11 @@
 //! - `cancellable`：收到 `CancelRequested` 后以 `RunFailed(Cancelled)` 结束。
 //!
 //! 适配器必须通过 [`catalog`] 注册这三个工作流，并实现相同的错误与幂等语义。
+//!
+//! 后续纳入套件的场景清单：
+//! - timer：到期触发与取消幂等，仅对声明 `capabilities().timers == true` 的适配器执行（当前由
+//!   `engine` 的 `timer.rs` 集成测试单独覆盖）。
+//! - checkpoint：快照写入原子性与水位恢复，依赖 P2 投影 checkpoint 格式定稿后补充。
 
 use std::sync::Arc;
 use std::time::Duration;

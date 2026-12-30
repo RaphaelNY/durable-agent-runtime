@@ -459,3 +459,110 @@ fn cp2_cp3_subprocess_killed_during_append_storm_recovers_valid_prefix() {
     let reopened = Journal::open(&path).unwrap();
     assert_eq!(reopened.read_events().unwrap().len(), events.len() + 1);
 }
+
+#[test]
+fn append_batch_persists_multiple_runs_and_reopens_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut journal = Journal::create(&path).unwrap();
+
+    let batch = vec![
+        envelope(run_a(), 0),
+        envelope(run_b(), 0),
+        envelope(run_a(), 1),
+        envelope(run_a(), 2),
+    ];
+    let positions = journal.append_batch(&batch).unwrap();
+    assert_eq!(positions.len(), 4);
+    assert_eq!(
+        positions.last().unwrap().offset as usize,
+        fs::metadata(&path).unwrap().len() as usize
+    );
+    assert_eq!(journal.position(), *positions.last().unwrap());
+    assert_eq!(journal.next_seq(run_a()), 3);
+    assert_eq!(journal.next_seq(run_b()), 1);
+
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap(), batch);
+}
+
+#[test]
+fn append_batch_invalid_item_writes_nothing_and_keeps_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut journal = Journal::create(&path).unwrap();
+    journal.append(&envelope(run_a(), 0)).unwrap();
+    let before_len = fs::metadata(&path).unwrap().len();
+    let before_pos = journal.position();
+
+    assert!(journal.append_batch(&[]).unwrap().is_empty());
+    assert_eq!(journal.position(), before_pos);
+
+    let gap_batch = vec![envelope(run_a(), 1), envelope(run_a(), 3)];
+    assert!(matches!(
+        journal.append_batch(&gap_batch),
+        Err(JournalError::SeqMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+
+    let mut oversized = envelope(run_a(), 2);
+    if let EventKind::ActivityScheduled { params_inline, .. } = &mut oversized.kind {
+        *params_inline = Some(vec![b'x'; MAX_RECORD_BYTES]);
+    }
+    assert!(matches!(
+        journal.append_batch(&[envelope(run_a(), 1), oversized]),
+        Err(JournalError::RecordTooLarge { .. })
+    ));
+
+    assert_eq!(fs::metadata(&path).unwrap().len(), before_len);
+    assert_eq!(journal.position(), before_pos);
+    assert_eq!(journal.next_seq(run_a()), 1);
+
+    let positions = journal
+        .append_batch(&[envelope(run_a(), 1), envelope(run_a(), 2)])
+        .unwrap();
+    assert_eq!(positions.len(), 2);
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap().len(), 3);
+}
+
+#[test]
+fn append_batch_torn_tail_recovers_contiguous_prefix_and_accepts_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut journal = Journal::create(&path).unwrap();
+    journal.append(&envelope(run_a(), 0)).unwrap();
+    drop(journal);
+
+    // 模拟批次写到一半掉电：前两条完整记录与第三条前半截已写入并留在磁盘上。
+    let unsynced_batch = [
+        envelope(run_a(), 1),
+        envelope(run_a(), 2),
+        envelope(run_a(), 3),
+        envelope(run_a(), 4),
+    ];
+    let mut raw = Vec::new();
+    for event in &unsynced_batch[..2] {
+        raw.extend_from_slice(&encode_line(event));
+    }
+    let torn_line = encode_line(&unsynced_batch[2]);
+    raw.extend_from_slice(&torn_line[..torn_line.len() / 2]);
+
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&raw).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let recovered = journal.read_events().unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(journal.next_seq(run_a()), 3);
+
+    // 未 ack 的 seq 3、4 重发后形成连续前缀，重开不丢不重。
+    journal.append_batch(&unsynced_batch[2..]).unwrap();
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap().len(), 5);
+}

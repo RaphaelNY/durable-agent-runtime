@@ -129,7 +129,7 @@ enum Command {
 - 重放时，`on_event` 返回的命令序列必须与历史记录一致；不一致就是非确定性，必须报错而不是继续。
 - **重放错误分类**：重放期的命令不匹配返回 `ReplayError::NonDeterministic`（携带 `seq`、期望命令与实际命令），Engine 暂停该 run 并保留原日志，**不追加 `RunFailed`**，以便回滚代码后继续恢复。业务失败只能由 Workflow 显式返回 `Command::FailRun`，才落盘 `RunFailed`。
 - **单写者事件循环**：每个 run 的外部输入（Activity 完成、定时器、取消/审批信号）汇入同一队列，统一分配 `seq`、append、调用 `on_event`；Worker 只回传消息，不直接修改 `Workflow::State`。
-- **单步命令批处理（P1 group commit 阶段）**：同一次 `on_event` 产出的多条命令可合并为一批写入并只 fsync 一次；重放时按顺序做前缀匹配，已落盘的跳过、未落盘的补写。任何 Activity 在其 `ActivityScheduled` 所在批次 fsync 成功前不得派发。
+- **单步命令批处理与 GroupCommit**：`Durability::GroupCommit` 下同批输入的输入事件与各自 `on_event` 产出的命令事件按 `[输入1, 命令..., 输入2, 命令...]` 顺序合并为一批，只 `write_all` + fsync 一次；重放时按顺序做命令前缀匹配，已落盘的跳过、未落盘的补写。任何 Activity 在其 `ActivityScheduled` 所在批次 fsync 成功前不得派发。批次 fsync 失败时整批不部分 ack，并终止循环交由重启重放（见 ADR-0010 §4）。
 
 ## 5. Activity 契约
 
