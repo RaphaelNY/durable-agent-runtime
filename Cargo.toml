@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/schema", "crates/engine"]
+members = ["crates/schema", "crates/execution", "crates/engine"]
 
 [workspace.package]
 edition = "2024"
@@ -20,3 +20,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 ulid = { version = "1", features = ["serde"] }
 
 schema = { path = "crates/schema" }
+execution = { path = "crates/execution" }

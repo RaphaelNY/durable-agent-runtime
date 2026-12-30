@@ -2,7 +2,8 @@
 //! 可选字段向后兼容与幂等键派生规则（ADR-0006、ADR-0008）。
 
 use schema::{
-    Digest, ErrorClass, EventEnvelope, EventId, EventKind, IdempotencyKey, RunId, StepId,
+    CURRENT_SCHEMA_VERSION, Digest, ErrorClass, EventEnvelope, EventId, EventKind, IdempotencyKey,
+    RunId, StepId, upgrade_event,
 };
 
 fn sample_envelope(kind: EventKind) -> EventEnvelope {
@@ -11,7 +12,7 @@ fn sample_envelope(kind: EventKind) -> EventEnvelope {
         run_id: RunId::from_ulid("01BX5ZZKBKACTAV9WEVGEMMVRZ").unwrap(),
         seq: 2,
         ts_ms: 1_700_000_000_000,
-        schema_version: 1,
+        schema_version: CURRENT_SCHEMA_VERSION,
         kind,
     }
 }
@@ -80,6 +81,59 @@ fn activity_completed_encodes_inline_bytes_as_base64() {
 
     let decoded: EventEnvelope = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, envelope);
+}
+
+#[test]
+fn v2_signal_and_cancel_roundtrip() {
+    let signal = sample_envelope(EventKind::SignalReceived {
+        name: "approve".to_string(),
+        payload_digest: Digest::of_bytes(b"ok"),
+        payload_inline: Some(b"ok".to_vec()),
+        payload_ref: None,
+    });
+    let value = serde_json::to_value(&signal).unwrap();
+    assert_eq!(value["schema_version"], 2);
+    assert_eq!(value["kind"]["type"], "SignalReceived");
+    assert_eq!(value["kind"]["payload_inline"], "b2s=");
+    let decoded: EventEnvelope = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, signal);
+
+    let cancel = sample_envelope(EventKind::CancelRequested);
+    let value = serde_json::to_value(&cancel).unwrap();
+    assert_eq!(value["kind"]["type"], "CancelRequested");
+    let decoded: EventEnvelope = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, cancel);
+}
+
+#[test]
+fn v1_run_started_upgrades_without_input_bytes() {
+    let legacy = serde_json::json!({
+        "event_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "run_id": "01BX5ZZKBKACTAV9WEVGEMMVRZ",
+        "seq": 0,
+        "ts_ms": 1700000000000u64,
+        "schema_version": 1,
+        "kind": {
+            "type": "RunStarted",
+            "workflow": "legacy",
+            "input_digest": Digest::of_bytes(b"legacy-input").to_string()
+        }
+    });
+    let decoded: EventEnvelope = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.schema_version, 1);
+    let upgraded = upgrade_event(decoded).unwrap();
+    assert_eq!(upgraded.schema_version, CURRENT_SCHEMA_VERSION);
+    match upgraded.kind {
+        EventKind::RunStarted {
+            input_inline,
+            input_ref,
+            ..
+        } => {
+            assert!(input_inline.is_none());
+            assert!(input_ref.is_none());
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
 }
 
 #[test]

@@ -10,7 +10,7 @@ struct EventEnvelope {
     run_id: RunId,          // ULID
     seq: u64,               // 每个 run 内单调递增，从 0 开始
     ts_ms: u64,             // 注入 Clock，Unix epoch ms；只用于展示/定时器
-    schema_version: u16,    // 从 1 开始；规则见 ADR-0006
+    schema_version: u16,    // 当前为 2；v1 事件读取时升级，规则见 ADR-0006 / ADR-0012
     kind: EventKind,
 }
 ```
@@ -26,6 +26,8 @@ enum EventKind {
     RunStarted {
         workflow: String,
         input_digest: Digest,
+        input_inline: Option<Vec<u8>>, // ≤8 KiB 内联，与 input_ref 必有其一（v2）
+        input_ref: Option<BlobRef>,    // >8 KiB 走内容寻址 blob
     },
     ActivityScheduled {
         step_id: StepId,
@@ -55,6 +57,13 @@ enum EventKind {
     TimerFired {
         timer_id: TimerId,
     },
+    SignalReceived {
+        name: String,
+        payload_digest: Digest,
+        payload_inline: Option<Vec<u8>>, // ≤8 KiB 内联
+        payload_ref: Option<BlobRef>,    // >8 KiB 走内容寻址 blob
+    },
+    CancelRequested, // 交给状态机决定后续命令，不直接终止 run
     RunCompleted {
         result_digest: Digest,
     },
@@ -72,7 +81,7 @@ enum EventKind {
 - `error_class` 是稳定枚举/短字符串，便于统计和重试策略；不要存完整错误栈。
 - 新增字段必须向后兼容；删除/改语义必须升 `schema_version`。
 
-> 事件字段与 wire format 见 ADR-0006；Digest/BlobRef 的表示、`result_inline` 8 KiB 阈值与 blob 写入顺序已定稿，见 [ADR-0008](decisions/0008-payload-and-blob.md)。
+> 事件字段与 wire format 见 ADR-0006；Digest/BlobRef 的表示、`result_inline` 8 KiB 阈值与 blob 写入顺序已定稿，见 [ADR-0008](decisions/0008-payload-and-blob.md)。v2 新增输入字段、`SignalReceived`、`CancelRequested` 与 Execution API 契约见 [ADR-0012](decisions/0012-execution-api.md)。
 
 ## 3. Journal 记录分帧
 
@@ -120,7 +129,7 @@ enum Command {
 - 重放时，`on_event` 返回的命令序列必须与历史记录一致；不一致就是非确定性，必须报错而不是继续。
 - **重放错误分类**：重放期的命令不匹配返回 `ReplayError::NonDeterministic`（携带 `seq`、期望命令与实际命令），Engine 暂停该 run 并保留原日志，**不追加 `RunFailed`**，以便回滚代码后继续恢复。业务失败只能由 Workflow 显式返回 `Command::FailRun`，才落盘 `RunFailed`。
 - **单写者事件循环**：每个 run 的外部输入（Activity 完成、定时器、取消/审批信号）汇入同一队列，统一分配 `seq`、append、调用 `on_event`；Worker 只回传消息，不直接修改 `Workflow::State`。
-- **单步命令批处理（P1 group commit 阶段）**：同一次 `on_event` 产出的多条命令可合并为一批写入并只 fsync 一次；重放时按顺序做前缀匹配，已落盘的跳过、未落盘的补写。任何 Activity 在其 `ActivityScheduled` 所在批次 fsync 成功前不得派发。
+- **单步命令批处理与 GroupCommit**：`Durability::GroupCommit` 下同批输入的输入事件与各自 `on_event` 产出的命令事件按 `[输入1, 命令..., 输入2, 命令...]` 顺序合并为一批，只 `write_all` + fsync 一次；重放时按顺序做命令前缀匹配，已落盘的跳过、未落盘的补写。任何 Activity 在其 `ActivityScheduled` 所在批次 fsync 成功前不得派发。批次 fsync 失败时整批不部分 ack，并终止循环交由重启重放（见 ADR-0010 §4）。
 
 ## 5. Activity 契约
 
@@ -156,7 +165,7 @@ trait Activity {
 - **至少一次**：崩溃恢复后，未记录完成的活动会被重新调度，可能执行两次。
 - **幂等键**：`idempotency_key = hash(run_id, step_id)`，重试复用同一个键；外部系统用它去重。
 - **超时与结果未知**：超时或连接中断时，请求可能已在服务端提交（与 CP5 同属结果未知窗口）。`ReadOnly` 与 `KeyedWrite` 自动重试；`NonIdempotentWrite` 仅在请求确定未发出时自动重试，结果未知时暂停并等待重试策略或人工裁决。
-- **取消**：尽力而为；不保证副作用已停止。取消后 Worker 若仍返回完成结果，Engine 记录事实事件，状态机按当前 run 状态决定是否采纳。
+- **取消**：尽力而为；不保证副作用已停止。取消以非终止的 `CancelRequested` 事件进入状态机，由状态机决定清理与终止命令；取消后 Worker 若仍返回完成结果，Engine 记录事实事件，状态机按当前 run 状态决定是否采纳。
 - **结果**：完成后写 `ActivityCompleted`，小结果内联、大结果存 digest + blob ref（先落盘 blob）；重放时直接复用，不再执行。
 - **三阶段意图日志（后续可选，P1 不实现）**：增加 `ActivityStarted { step_id, attempt }`（fsync 后再发起调用），可把“已调度未派发”与“已派发结果未知”区分开，让非幂等写工具在派发前崩溃时也能自动重试。每次调用多一次 fsync，且仅覆盖派发前窗口，收益偏窄；待出现远程 worker、长排队派发或非幂等工具占比较高等场景再评估（新增事件类型需升 `schema_version`）。
 

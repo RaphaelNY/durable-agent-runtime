@@ -12,7 +12,7 @@ mod id;
 mod workflow;
 
 pub use digest::{BlobRef, Digest, IdempotencyKey};
-pub use event::{ErrorClass, EventEnvelope, EventKind};
+pub use event::{CURRENT_SCHEMA_VERSION, ErrorClass, EventEnvelope, EventKind, upgrade_event};
 pub use id::{EventId, RunId, StepId, TimerId};
 pub use workflow::{Command, Snapshot, Workflow, WorkflowError, canonical_state_hash};
 
@@ -30,4 +30,7 @@ pub enum SchemaError {
     /// 状态快照 JSON 序列化或反序列化失败。
     #[error("snapshot codec error: {0}")]
     Codec(#[from] serde_json::Error),
+    /// 事件 `schema_version` 高于当前实现支持的版本。
+    #[error("unsupported event schema version: {0}")]
+    UnsupportedSchemaVersion(u16),
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::{envelope, run_a, run_b};
 use engine::journal::{Journal, JournalError, MAX_RECORD_BYTES};
-use schema::{Digest, EventEnvelope, EventKind};
+use schema::{CURRENT_SCHEMA_VERSION, Digest, EventEnvelope, EventId, EventKind};
 
 fn encode_line(event: &EventEnvelope) -> Vec<u8> {
     let json = serde_json::to_vec(event).unwrap();
@@ -238,6 +238,68 @@ fn oversized_record_is_rejected_without_writing() {
     assert_eq!(read_raw(&path), before);
 }
 
+#[test]
+fn v1_event_is_upgraded_on_read_and_readonly_scan_does_not_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let journal = Journal::create(&path).unwrap();
+    drop(journal);
+
+    let legacy = EventEnvelope {
+        event_id: EventId::new(),
+        run_id: run_a(),
+        seq: 0,
+        ts_ms: 1_700_000_000_000,
+        schema_version: 1,
+        kind: EventKind::RunStarted {
+            workflow: "legacy".to_string(),
+            input_digest: Digest::of_bytes(b"legacy-input"),
+            input_inline: None,
+            input_ref: None,
+        },
+    };
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&encode_line(&legacy)).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let journal = Journal::open(&path).unwrap();
+    let events = journal.read_events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].schema_version, CURRENT_SCHEMA_VERSION);
+    match &events[0].kind {
+        EventKind::RunStarted {
+            workflow,
+            input_inline,
+            input_ref,
+            ..
+        } => {
+            assert_eq!(workflow, "legacy");
+            assert!(input_inline.is_none());
+            assert!(input_ref.is_none());
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
+    assert_eq!(journal.next_seq(run_a()), 1);
+    drop(journal);
+
+    let torn = encode_line(&envelope(run_a(), 1));
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&torn[..torn.len() / 2]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let torn_len = fs::metadata(&path).unwrap().len();
+
+    let readonly = Journal::read_events_readonly(&path).unwrap();
+    assert_eq!(readonly.len(), 1);
+    assert_eq!(readonly[0].schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(fs::metadata(&path).unwrap().len(), torn_len);
+
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap().len(), 1);
+    assert!(fs::metadata(&path).unwrap().len() < torn_len);
+}
+
 // `--nocapture` 下测试框架会先输出 "running 1 test"，因此逐行扫描直到子进程报告就绪，并设超时防止卡死。
 fn wait_for_ready(child: &mut std::process::Child) {
     let stdout = child.stdout.take().unwrap();
@@ -396,4 +458,111 @@ fn cp2_cp3_subprocess_killed_during_append_storm_recovers_valid_prefix() {
     journal.append(&envelope(run_a(), next)).unwrap();
     let reopened = Journal::open(&path).unwrap();
     assert_eq!(reopened.read_events().unwrap().len(), events.len() + 1);
+}
+
+#[test]
+fn append_batch_persists_multiple_runs_and_reopens_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut journal = Journal::create(&path).unwrap();
+
+    let batch = vec![
+        envelope(run_a(), 0),
+        envelope(run_b(), 0),
+        envelope(run_a(), 1),
+        envelope(run_a(), 2),
+    ];
+    let positions = journal.append_batch(&batch).unwrap();
+    assert_eq!(positions.len(), 4);
+    assert_eq!(
+        positions.last().unwrap().offset as usize,
+        fs::metadata(&path).unwrap().len() as usize
+    );
+    assert_eq!(journal.position(), *positions.last().unwrap());
+    assert_eq!(journal.next_seq(run_a()), 3);
+    assert_eq!(journal.next_seq(run_b()), 1);
+
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap(), batch);
+}
+
+#[test]
+fn append_batch_invalid_item_writes_nothing_and_keeps_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut journal = Journal::create(&path).unwrap();
+    journal.append(&envelope(run_a(), 0)).unwrap();
+    let before_len = fs::metadata(&path).unwrap().len();
+    let before_pos = journal.position();
+
+    assert!(journal.append_batch(&[]).unwrap().is_empty());
+    assert_eq!(journal.position(), before_pos);
+
+    let gap_batch = vec![envelope(run_a(), 1), envelope(run_a(), 3)];
+    assert!(matches!(
+        journal.append_batch(&gap_batch),
+        Err(JournalError::SeqMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+
+    let mut oversized = envelope(run_a(), 2);
+    if let EventKind::ActivityScheduled { params_inline, .. } = &mut oversized.kind {
+        *params_inline = Some(vec![b'x'; MAX_RECORD_BYTES]);
+    }
+    assert!(matches!(
+        journal.append_batch(&[envelope(run_a(), 1), oversized]),
+        Err(JournalError::RecordTooLarge { .. })
+    ));
+
+    assert_eq!(fs::metadata(&path).unwrap().len(), before_len);
+    assert_eq!(journal.position(), before_pos);
+    assert_eq!(journal.next_seq(run_a()), 1);
+
+    let positions = journal
+        .append_batch(&[envelope(run_a(), 1), envelope(run_a(), 2)])
+        .unwrap();
+    assert_eq!(positions.len(), 2);
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap().len(), 3);
+}
+
+#[test]
+fn append_batch_torn_tail_recovers_contiguous_prefix_and_accepts_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut journal = Journal::create(&path).unwrap();
+    journal.append(&envelope(run_a(), 0)).unwrap();
+    drop(journal);
+
+    // 模拟批次写到一半掉电：前两条完整记录与第三条前半截已写入并留在磁盘上。
+    let unsynced_batch = [
+        envelope(run_a(), 1),
+        envelope(run_a(), 2),
+        envelope(run_a(), 3),
+        envelope(run_a(), 4),
+    ];
+    let mut raw = Vec::new();
+    for event in &unsynced_batch[..2] {
+        raw.extend_from_slice(&encode_line(event));
+    }
+    let torn_line = encode_line(&unsynced_batch[2]);
+    raw.extend_from_slice(&torn_line[..torn_line.len() / 2]);
+
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&raw).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let recovered = journal.read_events().unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(journal.next_seq(run_a()), 3);
+
+    // 未 ack 的 seq 3、4 重发后形成连续前缀，重开不丢不重。
+    journal.append_batch(&unsynced_batch[2..]).unwrap();
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.read_events().unwrap().len(), 5);
 }

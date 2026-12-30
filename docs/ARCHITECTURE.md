@@ -15,9 +15,12 @@
 
 ```
 crates/schema   ← 事件、ID、trait（无业务依赖）
-     ▲     ▲
-     │     │
-crates/engine  crates/memory
+     ▲
+     │
+crates/execution ← Execution API、内存适配器、conformance suite
+     ▲
+     │
+crates/engine   crates/memory
      ▲             ▲
      └──── crates/demo ────┘
 ```
@@ -29,14 +32,22 @@ crates/engine  crates/memory
 - `VectorIndex` trait（upsert / search / snapshot / restore）
 - `Embedder` trait
 
-schema 不依赖 engine 或 memory；两个 crate 只依赖 schema，互不依赖。
+schema 不依赖 engine、execution 或 memory；execution 只依赖 schema，engine 依赖 schema 与 execution。
+
+### execution
+
+- **Execution API**：start / signal / query / cancel / capabilities 端口。
+- **WorkflowCatalog**：按名称创建擦除状态类型的工作流实例。
+- **MemoryRuntime**：进程内测试替身，不提供持久化与定时器。
+- **Conformance suite v0**：同一套行为断言运行在内存适配器与 durable 适配器上。
 
 ### engine
 
-- **Journal**：追加写、记录分帧、校验和、fsync 策略、尾部修复。
+- **Journal**：追加写、记录分帧、校验和、fsync 策略、尾部修复与只读前缀扫描。
 - **Run state machine**：从 journal 重放得到 run 状态；命令与历史必须匹配（防不确定性）。
-- **Scheduler**：按 run 串行推进；activity 进入执行池；定时器到期触发。
+- **Scheduler**：按 run 串行推进；activity 进入执行池；定时器到期触发；signal / cancel 经同一队列提交。
 - **Activity executor**：超时、重试、退避；幂等键透传。
+- **Durable adapter**：实现 Execution API；每个 run 独立 journal，query 通过只读扫描与重放得到状态摘要。
 - **Snapshot / compaction**：run 状态快照 + journal 截断（策略见开放问题）。
 - **Crash recovery**：扫描 journal、截断半条记录、重建状态、恢复 pending activity/timer。
 
@@ -55,7 +66,7 @@ schema 不依赖 engine 或 memory；两个 crate 只依赖 schema，互不依�
 ```
 workflow step
   → engine 构造事件
-  → journal.append(event)        （按 durability 配置 fsync）
+  → journal.append / append_batch （按 durability 配置逐条或整批 fsync）
   → 返回 step 已持久化
   ↓
 indexer 异步 tail journal
@@ -93,7 +104,7 @@ workflow activity: memory.search
 
 ## 4. 一致性模型
 
-- **Journal**：单写者、顺序追加；`durable` 模式下每次 append 后 fsync，`group-commit` 模式下批量 fsync；两种模式都只在 fsync 成功后向调用方 ack。已 ack 的事件承诺掉电安全（Linux `fsync`；macOS `fsync` + `F_FULLFSYNC`）；未 ack 的事件可能丢失。恢复只保证"最后一条完整记录之前"的状态。
+- **Journal**：单写者、顺序追加；`Durable` 模式下每次 `append` 后 fsync，`GroupCommit` 模式下单写者循环把同批输入与命令事件经 `append_batch` 合并做一次 fsync；两种模式都只在 fsync 成功后向调用方 ack。已 ack 的事件承诺掉电安全（Linux `fsync`；macOS `fsync` + `F_FULLFSYNC`）；未 ack 的事件可能丢失（GroupCommit 批次 fsync 失败时整批报错并终止循环，重启从已验证前缀重放）。恢复只保证"最后一条完整记录之前"的状态。
 - **Engine state**：从 journal 确定性重放；同一 journal 的状态哈希必须一致。
 - **Memory index**：最终一致。`watermark` 表示索引已消费到的位置；查询结果可能落后于最新 journal。
 - **读己之写**：默认不保证。工作流如果在同一个 run 里刚写入记忆就查询，可能查不到；需要显式等待 watermark 或使用 `as_of` 语义。

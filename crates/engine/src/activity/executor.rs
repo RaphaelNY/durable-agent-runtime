@@ -11,6 +11,7 @@ use super::types::{
 };
 use crate::blob::BlobStore;
 use crate::runtime::EngineCommand;
+use crate::test_hooks::crash_point;
 
 /// 活动执行器；持有只读注册表与 blob store，可在多个 Tokio 任务间共享。
 pub struct ActivityExecutor<C> {
@@ -91,6 +92,7 @@ where
         loop {
             ctx.timeout_ms = timeout_ms;
             let attempt = ctx.attempt;
+            crash_point("activity_attempt_before_execute");
             let outcome = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
                 activity.execute_boxed(&ctx, &params),
@@ -102,10 +104,9 @@ where
                     return if bytes.len() <= 8 * 1024 {
                         Ok(StoredPayload::Inline(bytes))
                     } else {
-                        self.blobs
-                            .put(&bytes)
-                            .map(StoredPayload::Blob)
-                            .map_err(Into::into)
+                        let blob_ref = self.blobs.put(&bytes)?;
+                        crash_point("result_blob_before_return");
+                        Ok(StoredPayload::Blob(blob_ref))
                     };
                 }
                 Ok(Err(err @ ActivityError::Permanent(_))) => {
@@ -114,14 +115,17 @@ where
                 Ok(Err(err @ ActivityError::NotSent(_))) => {
                     // 请求未离开本进程，对任何幂等等级都可安全重试。
                     if attempt >= max_attempts {
+                        crash_point("activity_exhausted_before_failed_result");
                         return Err(ExecuteError::Failed(err));
                     }
                 }
                 Ok(Err(err @ ActivityError::UnknownOutcome(_))) => {
                     if idempotency == Idempotency::NonIdempotentWrite {
+                        crash_point("activity_suspended_before_return");
                         return Err(ExecuteError::Suspended(err));
                     }
                     if attempt >= max_attempts {
+                        crash_point("activity_exhausted_before_failed_result");
                         return Err(ExecuteError::Failed(err));
                     }
                 }
@@ -129,15 +133,20 @@ where
                     let err =
                         ActivityError::UnknownOutcome(format!("timed out after {timeout_ms}ms"));
                     if idempotency == Idempotency::NonIdempotentWrite {
+                        crash_point("activity_suspended_before_return");
                         return Err(ExecuteError::Suspended(err));
                     }
                     if attempt >= max_attempts {
+                        crash_point("activity_exhausted_before_failed_result");
                         return Err(ExecuteError::Failed(err));
                     }
+                    crash_point("activity_timeout_before_retry");
                 }
             }
 
+            crash_point("activity_retry_backoff_before_sleep");
             tokio::time::sleep(Duration::from_millis(self.retry_policy.delay_ms(attempt))).await;
+            crash_point("activity_retry_backoff_after_sleep");
             ctx.attempt += 1;
         }
     }

@@ -37,7 +37,7 @@
 
 **实现**：
 
-1. journal：append、read、CRC、截断尾部、持久性模式（P1 先每条 fsync；group commit 后置，支持单次状态跃迁的多命令批量落盘与前缀匹配）
+1. journal：append / append_batch、read、CRC、截断尾部、持久性模式（`Durability::Durable` 每条 fsync；`Durability::GroupCommit` 合并同批输入与单步多命令一次 fsync，重放按前缀匹配）
 2. 状态机：`Workflow` trait、命令生成、重放、非确定性检测（`NonDeterministic` 只暂停不写日志）、单写者事件循环
 3. 活动执行器：超时、重试、退避、幂等键、按幂等能力分级处理结果未知
 4. 定时器：SetTimer / TimerFired
@@ -46,18 +46,17 @@
 
 **验收**：
 
-- 20 个崩溃点 × 100 次运行，不变量违反 = 0
-- 同一 journal 重放 100 次，状态哈希一致
-- 尾部半条记录能截断，且不影响之前的记录
-- 已 ack 的事件在模拟掉电下不丢：`durable` 每条 fsync；macOS 覆盖 `F_FULLFSYNC`
-- 同一套 conformance 测试能跑在 durable runtime 和内存适配器上
-- `cargo clippy -D warnings` 干净
+- [x] 20 个崩溃点 × 100 次运行，不变量违反 = 0（见 [CRASH_INJECTION.md](CRASH_INJECTION.md)）
+- [x] 同一 journal 重放 100 次，状态哈希一致（`crates/engine/tests/replay.rs`）
+- [x] 尾部半条记录能截断，且不影响之前的记录（`crates/engine/tests/journal.rs`）
+- [x] 已 ack 的事件在模拟掉电下不丢：`durable` 每条 fsync；macOS 覆盖 `F_FULLFSYNC`（ADR-0010、`crates/engine/src/fsync.rs`）
+- [x] 同一套 conformance 测试能跑在 durable runtime 和内存适配器上（`crates/engine/tests/execution_conformance.rs`）
+- [x] `cargo clippy -D warnings` 干净
 
 **数据**：
 
-- 恢复时间 vs journal 大小（10KB / 1MB / 100MB）
-- steps/s：每条 fsync vs group commit
-- 崩溃点覆盖矩阵
+- [x] 恢复时间 vs journal 大小（10KB / 1MB / 100MB）与 steps/s（每条 fsync vs group commit）：见 [P1_BENCHMARKS.md](P1_BENCHMARKS.md)
+- [x] 崩溃点覆盖矩阵：见 [CRASH_INJECTION.md](CRASH_INJECTION.md) §2
 
 **面试落点**：崩溃一致性、至少一次语义、幂等键、重放确定性。
 

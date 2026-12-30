@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# 仅在子进程崩溃注入测试中启用；关闭时 crash_point 编译为内联空操作。
+test-hooks = []
+
 [dependencies]
 blake3.workspace = true
 crc32fast.workspace = true
+execution.workspace = true
 libc.workspace = true
 schema.workspace = true
 serde.workspace = true
@@ -18,3 +23,7 @@ ulid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[bench]]
+name = "p1_bench"
+harness = false

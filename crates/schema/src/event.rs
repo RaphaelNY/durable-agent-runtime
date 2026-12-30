@@ -4,7 +4,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{BlobRef, Digest, EventId, RunId, StepId, TimerId};
+use crate::{BlobRef, Digest, EventId, RunId, SchemaError, StepId, TimerId};
+
+/// 当前写入事件使用的 `schema_version`。
+///
+/// v2 在 v1 基础上为 `RunStarted` 增加可选输入字段，并新增 `SignalReceived` 与 `CancelRequested`。
+pub const CURRENT_SCHEMA_VERSION: u16 = 2;
 
 /// 稳定的错误分类闭集。
 ///
@@ -33,12 +38,22 @@ pub enum ErrorClass {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum EventKind {
-    /// 运行开始，记录工作流名称与输入摘要。
+    /// 运行开始，记录工作流名称与输入；输入字节按 8 KiB 阈值内联或走 blob。
     RunStarted {
         /// 工作流定义名称。
         workflow: String,
         /// 运行输入的 BLAKE3-256 摘要。
         input_digest: Digest,
+        /// 输入不超过 8 KiB 时内联存储（base64），与 `input_ref` 必有其一。
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "optional_base64"
+        )]
+        input_inline: Option<Vec<u8>>,
+        /// 输入超过 8 KiB 时引用外部 blob；blob 必须先于本事件落盘并刷盘。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ref: Option<BlobRef>,
     },
     /// 两阶段意图日志的第一阶段：调度意图。`idempotency_key` 在调度时派生并固化。
     ActivityScheduled {
@@ -107,6 +122,25 @@ pub enum EventKind {
         /// 到期的定时器标识符。
         timer_id: TimerId,
     },
+    /// 外部信号；名称与载荷字节按 8 KiB 阈值内联或走 blob。
+    SignalReceived {
+        /// 信号名称，由工作流状态机解释。
+        name: String,
+        /// 信号载荷的 BLAKE3-256 摘要。
+        payload_digest: Digest,
+        /// 载荷不超过 8 KiB 时内联存储（base64），与 `payload_ref` 必有其一。
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "optional_base64"
+        )]
+        payload_inline: Option<Vec<u8>>,
+        /// 载荷超过 8 KiB 时引用外部 blob；blob 必须先于本事件落盘并刷盘。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_ref: Option<BlobRef>,
+    },
+    /// 取消请求：由 Engine 写入并交给 Workflow::on_event，状态机决定后续命令。
+    CancelRequested,
     /// 运行正常结束。
     RunCompleted {
         /// 运行最终结果的 BLAKE3-256 摘要。
@@ -131,6 +165,22 @@ pub struct EventEnvelope {
     pub ts_ms: u64,
     pub schema_version: u16,
     pub kind: EventKind,
+}
+
+/// 把旧版本事件升级到当前内部表示。
+///
+/// v1 → v2 只涉及 `schema_version` 与新增可选字段的默认值：旧 `RunStarted` 没有输入字节，
+/// 解码后 `input_inline` 与 `input_ref` 均为 `None`。函数只修改内存值，不改变原始日志字节；
+/// 高于当前版本返回 `SchemaError::UnsupportedSchemaVersion`。
+pub fn upgrade_event(mut event: EventEnvelope) -> Result<EventEnvelope, SchemaError> {
+    match event.schema_version {
+        1 => {
+            event.schema_version = CURRENT_SCHEMA_VERSION;
+            Ok(event)
+        }
+        CURRENT_SCHEMA_VERSION => Ok(event),
+        other => Err(SchemaError::UnsupportedSchemaVersion(other)),
+    }
 }
 
 mod optional_base64 {

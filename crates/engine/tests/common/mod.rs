@@ -25,7 +25,7 @@ pub fn event(run_id: RunId, seq: u64, kind: EventKind) -> EventEnvelope {
         run_id,
         seq,
         ts_ms: 1_700_000_000_000 + seq,
-        schema_version: 1,
+        schema_version: schema::CURRENT_SCHEMA_VERSION,
         kind,
     }
 }
@@ -38,6 +38,8 @@ pub fn started(run_id: RunId) -> EventEnvelope {
         EventKind::RunStarted {
             workflow: "book_hotel".to_string(),
             input_digest: Digest::of_bytes(b"input"),
+            input_inline: Some(b"input".to_vec()),
+            input_ref: None,
         },
     )
 }
